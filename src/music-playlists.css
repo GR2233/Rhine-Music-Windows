@@ -1,0 +1,533 @@
+/* 自建歌单：面板列表、歌单详情、「加入歌单」弹层 */
+
+.playlist-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 2px 10px;
+}
+
+.playlist-empty {
+  padding: 36px 12px;
+  text-align: center;
+  color: var(--muted);
+}
+.playlist-empty p {
+  margin: 0 0 14px;
+  font-size: 13px;
+}
+
+/* 一级：歌单行 */
+.playlist-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 26px 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  text-align: left;
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 180ms ease, color 180ms ease;
+}
+.playlist-row:hover {
+  background: var(--veil);
+  color: var(--accent);
+}
+.playlist-row-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  color: var(--accent);
+  font-size: 15px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.playlist-row-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.playlist-row-main strong {
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.playlist-row-main small {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.playlist-row-play {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  transition: color 160ms ease, border-color 160ms ease;
+}
+.playlist-row-play:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* 详情 */
+.playlist-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 2px 12px;
+}
+.playlist-detail-meta {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.playlist-detail-title {
+  padding: 0 2px 8px;
+}
+.playlist-detail-title small {
+  display: block;
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  color: var(--muted);
+}
+.playlist-detail-title h3 {
+  margin: 6px 0 0;
+  font-family: "Songti SC", "Source Han Serif SC", "Noto Serif SC", serif;
+  font-size: 26px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.playlist-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 2px 14px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 6px;
+}
+.playlist-action {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 160ms ease, border-color 160ms ease;
+}
+.playlist-action:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.playlist-action.is-danger:hover {
+  color: #d9534f;
+  border-color: #d9534f;
+}
+
+.playlist-track {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 44px 22px 24px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 8px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+.playlist-track:hover {
+  background: var(--veil);
+}
+.playlist-track-index {
+  font-size: 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.playlist-track-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.playlist-track-main strong {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.playlist-track-main small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.playlist-track-time {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.playlist-track-remove {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  cursor: pointer;
+  border-radius: 6px;
+  opacity: 0;
+  transition: opacity 160ms ease, color 160ms ease;
+}
+.playlist-track:hover .playlist-track-remove {
+  opacity: 1;
+}
+.playlist-track-remove:hover {
+  color: #d9534f;
+}
+.playlist-empty-line {
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* 单曲行里的「＋」 */
+.library-add-track {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  cursor: pointer;
+  justify-self: end;
+  opacity: 0;
+  transition: opacity 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+.playlist-addable:hover .library-add-track,
+.library-add-track:focus-visible {
+  opacity: 1;
+}
+.library-add-track:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* 弹层 */
+.playlist-picker {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+}
+.playlist-picker-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(6, 10, 16, 0.55);
+  backdrop-filter: blur(2px);
+}
+.playlist-picker-card {
+  position: relative;
+  width: min(420px, 88vw);
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  animation: playlist-picker-in 200ms cubic-bezier(0.22, 0.61, 0.28, 1);
+}
+@keyframes playlist-picker-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.99); }
+  to { opacity: 1; transform: none; }
+}
+.playlist-picker-card header {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: start;
+  gap: 10px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.playlist-picker-card header small {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: var(--muted);
+}
+.playlist-picker-card header h3 {
+  margin: 4px 0 0;
+  font-size: 15px;
+  font-weight: 500;
+}
+.playlist-picker-card header button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 8px;
+}
+.playlist-picker-card header button:hover {
+  background: var(--veil);
+  color: var(--ink);
+}
+.playlist-picker-list {
+  overflow: auto;
+  padding: 8px;
+  flex: 1;
+}
+.playlist-pick-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.playlist-pick-row:hover {
+  background: var(--veil);
+  color: var(--accent);
+}
+.playlist-pick-row small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.playlist-picker-empty {
+  margin: 0;
+  padding: 18px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+.playlist-picker-new {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--line);
+}
+.playlist-picker-new input {
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 70%, transparent);
+  color: var(--ink);
+  outline: none;
+}
+.playlist-picker-new input:focus {
+  border-color: var(--accent);
+}
+
+/* 专辑详情行里的「＋歌单」 */
+.track-row .track-playlist {
+  position: absolute;
+  right: 96px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+  background: var(--veil);
+  padding: 3px 7px;
+  border-radius: 7px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.track-row:hover .track-playlist,
+.track-row .track-playlist:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.track-row:hover .track-format {
+  opacity: 0;
+}
+.playlist-confirm-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* 新建 / 重命名弹层里的输入框 */
+.playlist-prompt-body {
+  padding: 14px 16px 16px;
+}
+.playlist-prompt-body input {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 13px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--ink);
+  outline: none;
+}
+.playlist-prompt-body input:focus {
+  border-color: var(--accent);
+}
+
+.playlist-row-index {
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+/* 弹层文字跟随主题，否则在深色卡片上会变成黑字 */
+.playlist-picker-card {
+  color: var(--ink);
+}
+.playlist-prompt header h3,
+.playlist-picker-card header h3 {
+  color: var(--ink);
+}
+
+/* 行尾的定位箭头：和「单曲」列表的 ↗ 一样，打开所在专辑 */
+.playlist-track-locate {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 4px 2px;
+  opacity: 0;
+  transition: opacity 160ms ease, color 160ms ease;
+}
+.playlist-track:hover .playlist-track-locate {
+  opacity: 1;
+}
+.playlist-track-locate:hover {
+  color: var(--accent);
+}
+
+/* 批量添加弹层 */
+.playlist-add-card {
+  width: min(520px, 92vw);
+  height: min(66vh, 560px);
+}
+.playlist-add-search {
+  padding: 12px 16px 6px;
+}
+.playlist-add-search input {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 12px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--ink);
+  outline: none;
+}
+.playlist-add-search input:focus {
+  border-color: var(--accent);
+}
+.playlist-add-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 8px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ink) 24%, transparent) transparent;
+}
+.playlist-add-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.playlist-add-row:hover {
+  background: var(--veil);
+}
+.playlist-add-row input {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+}
+.playlist-add-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.playlist-add-main strong {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.playlist-add-main small {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.playlist-add-time {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.playlist-add-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--line);
+}
+.playlist-add-count {
+  margin-right: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* 歌单列表与曲目同样逐条浮现 */
+.playlist-row,
+.playlist-track {
+  animation: rhine-result-in 420ms cubic-bezier(0.16, 0.84, 0.24, 1) both;
+  animation-delay: calc(var(--i, 0) * 45ms);
+}
+.playlist-track:nth-child(1) { --i: 0; }
+.playlist-track:nth-child(2) { --i: 1; }
+.playlist-track:nth-child(3) { --i: 2; }
+.playlist-track:nth-child(4) { --i: 3; }
+.playlist-track:nth-child(5) { --i: 4; }
+.playlist-track:nth-child(6) { --i: 5; }
+.playlist-track:nth-child(7) { --i: 6; }
+.playlist-track:nth-child(8) { --i: 7; }
+.playlist-track:nth-child(9) { --i: 8; }
+.playlist-track:nth-child(10) { --i: 9; }
+.playlist-track:nth-child(n+11) { --i: 10; }

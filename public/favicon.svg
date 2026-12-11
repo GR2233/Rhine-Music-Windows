@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Rhine Music">
+  <rect x="3" y="3" width="506" height="506" rx="110" fill="#EFEDE7" stroke="#171614" stroke-width="6"/>
+  <circle cx="315" cy="256" r="131" fill="#171614"/>
+  <circle cx="315" cy="256" r="69" fill="#EFEDE7"/>
+  <circle cx="315" cy="256" r="27" fill="#C2552F"/>
+  <rect x="69" y="136" width="225" height="240" rx="10" fill="#EFEDE7" stroke="#171614" stroke-width="7"/>
+  <text x="181" y="285" font-family="Segoe UI, Arial, sans-serif" font-size="150" font-weight="700" fill="#171614" text-anchor="middle">R</text>
+  <rect x="97" y="330" width="169" height="9" fill="#C2552F"/>
+</svg>

@@ -1,0 +1,887 @@
+/* 全屏歌词舞台（PV 风格） */
+
+.lyric-stage {
+  --wash-a: rgb(96 110 132);
+  --wash-b: rgb(196 168 128);
+  --beat: 0;
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  background: #04060a;
+  color: #f4f1ea;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 420ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  overflow: hidden;
+  font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+.lyric-stage[data-open="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* 背景：封面模糊 + 双色光雾 + 颗粒 */
+.lyric-stage .ls-backdrop {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  contain: strict;
+}
+.lyric-stage .ls-cover {
+  position: absolute;
+  inset: -18%;
+  width: 136%;
+  height: 136%;
+  object-fit: cover;
+  filter: blur(120px) saturate(180%) brightness(0.36);
+  opacity: 0.55;
+}
+.lyric-stage .ls-wash {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(80px);
+  opacity: 0.34;
+  animation: ls-breathe 9s ease-in-out infinite alternate;
+  will-change: opacity, transform;
+  mix-blend-mode: screen;
+}
+.lyric-stage .ls-wash-a {
+  width: 62vw;
+  height: 62vw;
+  left: -12vw;
+  top: -18vw;
+  background: radial-gradient(circle, color-mix(in srgb, var(--wash-a) 70%, transparent), transparent 68%);
+  animation: ls-drift-a 26s ease-in-out infinite alternate;
+}
+.lyric-stage .ls-wash-b {
+  width: 54vw;
+  height: 54vw;
+  right: -10vw;
+  bottom: -16vw;
+  background: radial-gradient(circle, color-mix(in srgb, var(--wash-b) 60%, transparent), transparent 70%);
+  animation: ls-drift-b 32s ease-in-out infinite alternate;
+}
+.lyric-stage .ls-backdrop::after {
+  content: ";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse at 50% 46%, rgba(4, 6, 10, 0) 30%, rgba(4, 6, 10, 0.55) 72%, rgba(4, 6, 10, 0.9) 100%),
+    linear-gradient(180deg, rgba(4, 6, 10, 0.72) 0%, rgba(4, 6, 10, 0.16) 34%, rgba(4, 6, 10, 0.2) 66%, rgba(4, 6, 10, 0.86) 100%);
+  pointer-events: none;
+}
+
+.lyric-stage .ls-grain {
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+  background-size: 3px 3px;
+  opacity: 0.35;
+}
+@keyframes ls-drift-a {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(6vw, 4vw, 0) scale(1.12); }
+}
+@keyframes ls-drift-b {
+  from { transform: translate3d(0, 0, 0) scale(1.05); }
+  to { transform: translate3d(-5vw, -4vw, 0) scale(1); }
+}
+
+/* 顶部信息 */
+.lyric-stage .ls-head {
+  flex: none;
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 30px 44px 0;
+}
+.lyric-stage .ls-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 60vw;
+}
+.lyric-stage .ls-head small {
+  font-size: 9px;
+  letter-spacing: 0.24em;
+  color: rgba(244, 241, 234, 0.42);
+}
+.lyric-stage .ls-title {
+  font-size: 15px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lyric-stage .ls-meta {
+  font-size: 11px;
+  color: rgba(244, 241, 234, 0.5);
+}
+.lyric-stage .ls-close {
+  border: 0;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(244, 241, 234, 0.75);
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 160ms ease, color 160ms ease;
+}
+.lyric-stage .ls-close:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+/* 歌词主体 */
+.lyric-stage .ls-body {
+  flex: 1 1 0%;
+  align-content: center;
+  justify-items: center;
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 2.2vh;
+  padding: 14vh 8vw 150px;
+  text-align: center;
+}
+.lyric-stage .ls-prev,
+.lyric-stage .ls-next {
+  margin: 0;
+  font-size: calc(clamp(14px, 1.35vw, 20px) * var(--ls-size-other, 1));
+  line-height: 1.6;
+  color: rgba(244, 241, 234, 0.34);
+  filter: blur(0.2px);
+  transition: opacity 320ms ease, transform 320ms ease;
+  opacity: 0.9;
+  max-width: 46vw;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lyric-stage .ls-prev[data-visible="false"],
+.lyric-stage .ls-next[data-visible="false"] {
+  opacity: 0;
+}
+.lyric-stage .ls-next {
+  transform: translateY(4px);
+}
+
+.lyric-stage .ls-current {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  gap: 0.02em;
+  max-width: 88vw;
+  font-size: calc(clamp(34px, 5.6vw, 84px) * var(--ls-size-current, 1));
+  font-weight: 700;
+  line-height: 1.28;
+  letter-spacing: 0.01em;
+  text-shadow: 0 12px 60px rgba(0, 0, 0, 0.45);
+  min-height: 1.3em;
+  will-change: transform;
+}
+.lyric-stage .ls-word {
+  display: inline-flex;
+  white-space: nowrap;
+}
+.lyric-stage .ls-space {
+  display: inline-block;
+  width: 0.28em;
+}
+.lyric-stage .ls-char {
+  color: rgba(244, 241, 234, 0.42);
+  transition: color 260ms ease, text-shadow 260ms ease, transform 260ms ease;
+  display: inline-block;
+  white-space: pre;
+}
+.lyric-stage .ls-char.is-sung {
+  color: rgba(255, 252, 245, 0.96);
+}
+.lyric-stage .ls-char.is-current {
+  color: #fff;
+  text-shadow:
+    0 0 22px color-mix(in srgb, var(--wash-b) 70%, transparent),
+    0 10px 40px rgba(0, 0, 0, 0.5);
+}
+
+/* 逐字入场：字符节点每次切句都是新建的，动画自然只跑一次 */
+.lyric-stage .ls-char {
+  animation: ls-char-in 420ms cubic-bezier(0.16, 0.84, 0.24, 1) both;
+  animation-delay: var(--d, calc(var(--i) * 26ms));
+}
+@keyframes ls-char-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.lyric-stage .ls-notice {
+  margin: 0;
+  font-size: clamp(18px, 2vw, 26px);
+  font-weight: 400;
+  color: rgba(244, 241, 234, 0.6);
+  letter-spacing: 0.04em;
+}
+
+/* 底部：默认只有一条细进度线，鼠标靠近才展开控制条 */
+.lyric-stage .ls-dock {
+  position: relative;
+  grid-row: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 30px 44px 26px;
+  font-size: 11px;
+  color: rgba(244, 241, 234, 0.5);
+  font-variant-numeric: tabular-nums;
+  transition: background 220ms ease;
+}
+/* 底部 60px 都是热区，细线也容易悬停到 */
+.lyric-stage .ls-dock::before {
+  content: ";
+  position: absolute;
+  inset: -22px 0 0 0;
+}
+.lyric-stage .ls-dock.is-dock-open {
+  background: linear-gradient(to bottom, rgba(4, 6, 10, 0), rgba(4, 6, 10, 0.42));
+}
+
+.lyric-stage .ls-dock-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  opacity: 0;
+  max-height: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+  transition: opacity 220ms ease, transform 220ms ease, max-height 220ms ease;
+}
+.lyric-stage .ls-dock.is-dock-open .ls-dock-controls,
+.lyric-stage .ls-dock:focus-within .ls-dock-controls {
+  opacity: 1;
+  max-height: 48px;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.lyric-stage .ls-transport,
+.lyric-stage .ls-switches {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.lyric-stage .ls-dock-controls button {
+  border: 0;
+  background: transparent;
+  color: rgba(244, 241, 234, 0.6);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: color 160ms ease, background 160ms ease;
+  white-space: nowrap;
+}
+.lyric-stage .ls-dock-controls button:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.1);
+}
+.lyric-stage .ls-dock-controls button[aria-pressed=true] {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.14);
+}
+.lyric-stage .ls-dock-controls .ls-modes {
+  margin-left: auto;
+}
+
+.lyric-stage .ls-dock-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
+  align-items: center;
+  gap: 16px;
+}
+.lyric-stage .ls-track {
+  position: relative;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+  transition: height 180ms ease, background 180ms ease;
+}
+.lyric-stage .ls-dock.is-dock-open .ls-track {
+  height: 5px;
+  background: rgba(255, 255, 255, 0.2);
+}
+.lyric-stage .ls-progress {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  border-radius: 999px;
+  background: linear-gradient(to right, rgba(255, 255, 255, 0.7), var(--wash-b));
+  transition: width 200ms linear;
+}
+
+
+/* 播放队列抽屉 */
+.lyric-stage .ls-queue {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(360px, 34vw);
+  background: rgba(8, 11, 16, 0.86);
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  -webkit-backdrop-filter: blur(22px) saturate(1.15);
+  backdrop-filter: blur(22px) saturate(1.15);
+  transform: translateX(100%);
+  transition: transform 300ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  display: flex;
+  flex-direction: column;
+  z-index: 3;
+}
+.lyric-stage.is-queue-open .ls-queue {
+  transform: translateX(0);
+}
+.lyric-stage .ls-queue header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 24px 18px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.lyric-stage .ls-queue header small {
+  font-size: 9px;
+  letter-spacing: 0.18em;
+  color: rgba(244, 241, 234, 0.42);
+}
+.lyric-stage .ls-queue header strong {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 400;
+  color: rgba(244, 241, 234, 0.55);
+}
+.lyric-stage .ls-queue header button {
+  border: 0;
+  background: transparent;
+  color: rgba(244, 241, 234, 0.6);
+  font-size: 16px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 8px;
+}
+.lyric-stage .ls-queue header button:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+}
+.lyric-stage .ls-queue-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(226, 236, 246, 0.26) transparent;
+}
+.lyric-stage .ls-queue-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: rgba(244, 241, 234, 0.72);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.lyric-stage .ls-queue-row:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+.lyric-stage .ls-queue-row[aria-current=true] {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+.lyric-stage .ls-queue-index {
+  font-size: 9px;
+  color: rgba(244, 241, 234, 0.35);
+  font-variant-numeric: tabular-nums;
+}
+.lyric-stage .ls-queue-name {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.lyric-stage .ls-queue-name strong {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lyric-stage .ls-queue-name small {
+  font-size: 10px;
+  color: rgba(244, 241, 234, 0.42);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lyric-stage .ls-queue-time {
+  font-size: 10px;
+  color: rgba(244, 241, 234, 0.4);
+  font-variant-numeric: tabular-nums;
+}
+.lyric-stage .ls-queue-empty {
+  margin: 0;
+  padding: 26px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: rgba(244, 241, 234, 0.4);
+}
+
+@media (max-width: 780px) {
+  .lyric-stage .ls-dock { padding: 20px 22px 18px; }
+  .lyric-stage .ls-queue { width: 78vw; }
+}
+
+
+@media (max-width: 780px) {
+  .lyric-stage .ls-head { padding: 20px 22px 0; }
+  .lyric-stage .ls-foot { padding: 0 22px 20px; grid-template-columns: auto 1fr auto; }
+  .lyric-stage .ls-current { font-size: clamp(26px, 8vw, 46px); }
+  .lyric-stage .ls-prev, .lyric-stage .ls-next { max-width: 86vw; }
+}
+
+/* 同步微调提示 */
+.lyric-stage .ls-offset {
+  position: absolute;
+  left: 50%;
+  bottom: 92px;
+  transform: translateX(-50%) translateY(6px);
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(10, 14, 20, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(244, 241, 234, 0.9);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  opacity: 0;
+  transition: opacity 200ms ease, transform 200ms ease;
+  pointer-events: none;
+}
+.lyric-stage .ls-offset[data-visible="true"] {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+@keyframes ls-breathe {
+  from { opacity: 0.26; }
+  to { opacity: 0.44; }
+}
+
+/* ============ 多模式 ============ */
+
+/* 模式切换条 */
+.lyric-stage .ls-modes {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.lyric-stage .ls-modes button {
+  border: 0;
+  background: transparent;
+  color: rgba(244, 241, 234, 0.45);
+  font: inherit;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 160ms ease, background 160ms ease;
+}
+.lyric-stage .ls-modes button:hover {
+  color: rgba(244, 241, 234, 0.8);
+}
+.lyric-stage .ls-modes button[aria-pressed=true] {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+/* 滚动模式容器 */
+.lyric-stage .ls-scroll {
+  position: absolute;
+  inset: 12vh 0 14vh;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, transparent, #000 18%, #000 82%, transparent);
+}
+.lyric-stage .ls-scroll-list {
+  position: relative;
+  will-change: transform;
+  padding: 42vh 8vw;
+  text-align: center;
+}
+.lyric-stage .ls-line {
+  margin: 0;
+  padding: 0.55em 0;
+  font-size: clamp(18px, 2.1vw, 30px);
+  line-height: 1.45;
+  color: rgba(244, 241, 234, 0.22);
+  transition: color 420ms ease, opacity 420ms ease, transform 420ms ease;
+  transform: scale(0.96);
+}
+.lyric-stage .ls-line.is-near {
+  color: rgba(244, 241, 234, 0.4);
+}
+.lyric-stage .ls-line.is-active {
+  color: #fff;
+  transform: scale(1);
+  font-size: clamp(26px, 3.4vw, 52px);
+  font-weight: 700;
+  text-shadow: 0 10px 46px rgba(0, 0, 0, 0.55);
+}
+
+/* 打字机：唱到才出现 */
+.lyric-stage[data-mode=typewriter] .ls-char {
+  opacity: 0;
+  transform: none;
+  animation: none;
+  transition: opacity 160ms ease;
+}
+.lyric-stage[data-mode=typewriter] .ls-char.is-sung {
+  opacity: 1;
+  color: #fff;
+}
+.lyric-stage[data-mode=typewriter] .ls-char.is-current {
+  opacity: 1;
+  box-shadow: 0 2px 0 0 color-mix(in srgb, var(--wash-b) 80%, transparent);
+}
+
+/* 叠影：字符后面拖两层残影 */
+.lyric-stage[data-mode=echo] .ls-char {
+  position: relative;
+}
+.lyric-stage[data-mode=echo] .ls-char::before,
+.lyric-stage[data-mode=echo] .ls-char::after {
+  content: attr(data-c);
+  position: absolute;
+  left: 0;
+  top: 0;
+  color: color-mix(in srgb, var(--wash-b) 55%, transparent);
+  opacity: 0;
+  pointer-events: none;
+}
+.lyric-stage[data-mode=echo] .ls-char.is-sung::before {
+  opacity: 0.35;
+  transform: translate(-0.06em, 0.05em);
+  filter: blur(0.4px);
+}
+.lyric-stage[data-mode=echo] .ls-char.is-sung::after {
+  opacity: 0.18;
+  transform: translate(-0.12em, 0.1em);
+  filter: blur(1px);
+}
+
+/* hidden 必须压过布局里的 display */
+.lyric-stage .ls-body[hidden],
+.lyric-stage .ls-scroll[hidden] {
+  display: none;
+}
+
+/* 滚动模式：当前行不改变字号，避免每次切换整列重排 */
+.lyric-stage .ls-line {
+  font-size: clamp(18px, 2.1vw, 30px);
+}
+.lyric-stage .ls-line.is-active {
+  font-size: clamp(20px, 2.4vw, 34px);
+}
+
+/* 固定三行网格，隐藏中间行时底部不会被拉伸 */
+.lyric-stage .ls-head { grid-row: 1; }
+.lyric-stage .ls-body { grid-row: 2; }
+.lyric-stage .ls-foot { grid-row: 3; }
+
+.lyric-stage .ls-head-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 中间行必须能收缩，否则长歌词会把底部控制条挤出屏幕 */
+.lyric-stage .ls-body {
+  min-height: 0;
+  overflow: hidden;
+}
+.lyric-stage .ls-dock {
+  flex: none;
+}
+
+/* 底部控制条固定贴底，不参与纵向排布，避免被挤出可视区 */
+.lyric-stage .ls-dock {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+}
+.lyric-stage .ls-body {
+  padding-bottom: 118px;
+}
+.lyric-stage .ls-scroll {
+  bottom: 118px;
+}
+
+/* 舞台高度锁死视口，避免内容把容器撑高、把底部条顶出去 */
+.lyric-stage {
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: auto;
+  height: 100dvh;
+  max-height: 100dvh;
+}
+
+/* 翻译 / 罗马音：放在当前行下面，小一号 */
+.lyric-stage .ls-translation {
+  margin: 0.9em 0 0;
+  font-size: calc(clamp(13px, 1.3vw, 17px) * var(--ls-size-translation, 1));
+  line-height: 1.6;
+  letter-spacing: 0.02em;
+  color: rgba(244, 241, 234, 0.62);
+  text-align: center;
+  opacity: 0;
+  transition: opacity 260ms ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 70vw;
+}
+.lyric-stage .ls-translation[data-visible="true"],
+.lyric-stage .ls-reading[data-visible="true"] {
+  opacity: 1;
+}
+
+/* 读音（罗马音 / 假名注音）：比翻译再淡一点，紧跟在翻译下面 */
+.lyric-stage .ls-reading {
+  margin: 0.35em 0 0;
+  font-size: calc(clamp(13px, 1.3vw, 17px) * var(--ls-size-translation, 1));
+  line-height: 1.6;
+  letter-spacing: 0.02em;
+  color: rgba(244, 241, 234, 0.46);
+  text-align: center;
+  opacity: 0;
+  transition: opacity 260ms ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 70vw;
+}
+.lyric-stage[data-show-translation="false"] .ls-translation,
+.lyric-stage[data-show-reading="false"] .ls-reading {
+  display: none;
+}
+
+/* 设置按钮：与主界面设置同一枚图标 */
+.lyric-stage .ls-settings-button {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 30px;
+  margin-left: 8px;
+  padding: 0;
+  border: 1px solid rgba(244, 241, 234, 0.14);
+  border-radius: 999px;
+  background: rgba(18, 24, 32, 0.5);
+  color: rgba(244, 241, 234, 0.72);
+  cursor: pointer;
+  transition: color 160ms ease, border-color 160ms ease, background 160ms ease;
+}
+.lyric-stage .ls-settings-button svg { display: block; }
+.lyric-stage .ls-settings-button:hover,
+.lyric-stage .ls-settings-button[aria-expanded="true"] {
+  color: #f4f1ea;
+  border-color: rgba(244, 241, 234, 0.4);
+  background: rgba(34, 42, 54, 0.78);
+}
+
+/* 面板 */
+.lyric-stage .ls-settings-panel {
+  position: absolute;
+  right: 24px;
+  bottom: 128px;
+  width: 300px;
+  padding: 6px 0 10px;
+  border: 1px solid rgba(244, 241, 234, 0.12);
+  border-radius: 16px;
+  background: linear-gradient(180deg, rgba(20, 27, 36, 0.97), rgba(14, 19, 26, 0.97));
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(20px);
+  color: rgba(244, 241, 234, 0.86);
+  z-index: 6;
+  overflow: hidden;
+}
+.lyric-stage .ls-settings-panel[hidden] { display: none; }
+.lyric-stage .ls-settings-view[hidden] { display: none; }
+
+.lyric-stage .ls-settings-panel header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 12px 0 16px;
+}
+.lyric-stage .ls-settings-panel header strong {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  color: rgba(244, 241, 234, 0.92);
+}
+.lyric-stage .ls-settings-panel header button {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(244, 241, 234, 0.5);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.lyric-stage .ls-settings-panel header button:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: #f4f1ea;
+}
+.lyric-stage .ls-settings-panel header .ls-back { font-size: 20px; }
+
+.lyric-stage .ls-row {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 16px;
+  font-size: 12px;
+  color: rgba(244, 241, 234, 0.72);
+}
+.lyric-stage .ls-row > span { color: rgba(244, 241, 234, 0.6); white-space: nowrap; }
+.lyric-stage .ls-row input[type="checkbox"] {
+  grid-column: 3;
+  justify-self: end;
+  width: 15px;
+  height: 15px;
+  accent-color: #e0a86c;
+  cursor: pointer;
+}
+.lyric-stage .ls-row input[type="range"] {
+  grid-column: 2;
+  width: 100%;
+  accent-color: #e0a86c;
+  cursor: pointer;
+}
+.lyric-stage .ls-row b {
+  grid-column: 3;
+  text-align: right;
+  font-weight: 500;
+  font-size: 11px;
+  color: rgba(244, 241, 234, 0.6);
+  font-variant-numeric: tabular-nums;
+}
+.lyric-stage .ls-divider {
+  height: 1px;
+  margin: 6px 16px;
+  background: rgba(244, 241, 234, 0.08);
+}
+
+/* 来源行（可点开子列表） */
+.lyric-stage .ls-settings-panel .ls-source-row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  grid-template-columns: 82px minmax(0, 1fr) 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+.lyric-stage .ls-settings-panel .ls-source-row:hover { background: rgba(255, 255, 255, 0.05); }
+.lyric-stage .ls-source-name {
+  grid-column: 2;
+  font-style: normal;
+  font-size: 12px;
+  color: rgba(244, 241, 234, 0.88);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+.lyric-stage .ls-chevron {
+  grid-column: 3;
+  font-style: normal;
+  font-size: 15px;
+  color: rgba(244, 241, 234, 0.35);
+  text-align: right;
+}
+
+/* 来源状态 */
+.lyric-stage .ls-source-status {
+  margin: 4px 16px 2px;
+  min-height: 14px;
+  font-size: 11px;
+  color: rgba(244, 241, 234, 0.42);
+}
+.lyric-stage .ls-source-status[data-status="searching"] { color: rgba(224, 168, 108, 0.9); }
+.lyric-stage .ls-source-status[data-status="none"],
+.lyric-stage .ls-source-status[data-status="error"] { color: rgba(224, 120, 108, 0.9); }
+
+/* 来源子列表 */
+.lyric-stage .ls-source-list {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 8px 4px;
+}
+.lyric-stage .ls-source-list button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: rgba(244, 241, 234, 0.82);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease;
+}
+.lyric-stage .ls-source-list button span { font-size: 12px; }
+.lyric-stage .ls-source-list button small { font-size: 10.5px; color: rgba(244, 241, 234, 0.4); }
+.lyric-stage .ls-source-list button:hover { background: rgba(255, 255, 255, 0.06); }
+.lyric-stage .ls-source-list button[data-active="true"] {
+  background: rgba(224, 168, 108, 0.14);
+  color: #f6f2ea;
+}
+.lyric-stage .ls-source-list button[data-active="true"] span::after {
+  content: "✓";
+  margin-left: 8px;
+  color: #e0a86c;
+  font-size: 11px;
+}
+

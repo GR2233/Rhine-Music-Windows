@@ -1,0 +1,175 @@
+{
+  "version": "0.4.4",
+  "generator": "art/build-music-case.mjs",
+  "units": "scene units",
+  "dimensions": {
+    "width": 3.996,
+    "height": 3.35,
+    "depth": 0.19,
+    "center": {
+      "x": 0,
+      "y": 1.85,
+      "z": 0
+    }
+  },
+  "widths": {
+    "spine": 0.2690697674418605,
+    "glass": 3.7269302325581393
+  },
+  "cover": {
+    "width": 2.98,
+    "height": 2.98,
+    "x": 0.14,
+    "y": 1.85,
+    "z": 0.027
+  },
+  "layers": {
+    "rearFront": -0.055,
+    "print": 0.027,
+    "lidBack": 0.075,
+    "lidFront": 0.095,
+    "spineRight": -1.7289302325581395
+  },
+  "construction": [
+    {
+      "name": "Thin frosted lid",
+      "surface": "Frosted_Polymer",
+      "center": [
+        0.13453488372093025,
+        1.85,
+        0.084
+      ],
+      "size": [
+        3.7269302325581393,
+        3.35,
+        0.018
+      ],
+      "radius": 0.028,
+      "bevel": 0.004
+    },
+    {
+      "name": "High-frost binding spine",
+      "surface": "Ivory_Edges",
+      "center": [
+        -1.8634651162790696,
+        1.85,
+        0
+      ],
+      "size": [
+        0.2690697674418605,
+        3.35,
+        0.19
+      ],
+      "radius": 0.036,
+      "bevel": 0.011
+    },
+    {
+      "name": "Spine shoulder",
+      "surface": "Ivory_Edges",
+      "center": [
+        -1.7379302325581394,
+        1.85,
+        0.015
+      ],
+      "size": [
+        0.024,
+        3.24,
+        0.082
+      ],
+      "radius": 0.01,
+      "bevel": 0.003
+    },
+    {
+      "name": "Rear tray",
+      "surface": "Optical_Diffuser",
+      "center": [
+        0.13453488372093025,
+        1.85,
+        -0.075
+      ],
+      "size": [
+        3.7269302325581393,
+        3.35,
+        0.04
+      ],
+      "radius": 0.028,
+      "bevel": 0.004
+    },
+    {
+      "name": "Open perimeter seat",
+      "surface": "Optical_Diffuser",
+      "center": [
+        0.13453488372093025,
+        1.85,
+        -0.003
+      ],
+      "size": [
+        3.7269302325581393,
+        3.35,
+        0.118
+      ],
+      "radius": 0.035,
+      "bevel": 0.004,
+      "hole": [
+        3.5769302325581394,
+        3.2
+      ]
+    },
+    {
+      "name": "Front retaining lip",
+      "surface": "Ivory_Edges",
+      "center": [
+        0.13453488372093025,
+        1.85,
+        0.086
+      ],
+      "size": [
+        3.7269302325581393,
+        3.35,
+        0.012
+      ],
+      "radius": 0.04,
+      "bevel": 0.003,
+      "hole": [
+        3.02,
+        3.06
+      ]
+    },
+    {
+      "name": "Paper stop",
+      "surface": "Optical_Diffuser",
+      "center": [
+        0.13453488372093025,
+        0.242,
+        0.014
+      ],
+      "size": [
+        0.44,
+        0.026,
+        0.042
+      ],
+      "radius": 0.008,
+      "bevel": 0.003
+    },
+    {
+      "name": "Paper stop",
+      "surface": "Optical_Diffuser",
+      "center": [
+        0.13453488372093025,
+        3.458,
+        0.014
+      ],
+      "size": [
+        0.44,
+        0.026,
+        0.042
+      ],
+      "radius": 0.008,
+      "bevel": 0.003
+    }
+  ],
+  "meshes": 3,
+  "triangles": 1256,
+  "bytes": 97432,
+  "sha256": "3e7592b2f5b56a4d3a1d4b7e86f68ea82ad93e47dc3593346444e058bfeb83bc"
+}

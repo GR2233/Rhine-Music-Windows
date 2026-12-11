@@ -1,0 +1,445 @@
+.rhine-seek {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  height: 70px;
+  padding: 0 24px;
+  z-index: 45;
+  color: var(--ink);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  /* 透明底：只在最底部压一层很淡的渐隐，保证文字可读，不切出一条实色条 */
+  background: linear-gradient(to top, color-mix(in srgb, #04070c 46%, transparent), transparent 92%);
+  border-top: 1px solid color-mix(in srgb, var(--ink) 7%, transparent);
+  backdrop-filter: blur(10px) saturate(1.15);
+  -webkit-backdrop-filter: blur(10px) saturate(1.15);
+  transition: opacity 320ms ease, transform 320ms ease;
+}
+.rhine-seek.is-idle {
+  opacity: 0;
+  transform: translateY(12px);
+  pointer-events: none;
+}
+.rhine-seek[hidden] {
+  display: none;
+}
+
+/* 左：封面 + 曲目 */
+.rhine-seek-now-playing {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 0 1 260px;
+  min-width: 0;
+}
+.rhine-seek-cover {
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+}
+.rhine-seek-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.rhine-seek-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.rhine-seek-meta b {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: color-mix(in srgb, var(--ink) 96%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rhine-seek-meta small {
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--ink) 52%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 中：传送控件 */
+.rhine-seek-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.rhine-seek-icon,
+.rhine-seek-toggle {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: color-mix(in srgb, var(--ink) 70%, transparent);
+  cursor: pointer;
+  transition: background 160ms ease, color 160ms ease, transform 160ms ease;
+}
+.rhine-seek-icon:hover,
+.rhine-seek-icon:focus-visible {
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  color: var(--ink);
+  outline: none;
+}
+.rhine-seek-icon:active { transform: scale(0.92); }
+.rhine-seek-icon svg { width: 16px; height: 16px; fill: currentColor; }
+
+.rhine-seek-toggle {
+  width: 40px;
+  height: 40px;
+  margin: 0 4px;
+  background: var(--accent);
+  color: #16191f;
+  box-shadow: 0 8px 22px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.rhine-seek-toggle:hover,
+.rhine-seek-toggle:focus-visible {
+  background: color-mix(in srgb, var(--accent) 88%, #fff);
+  transform: scale(1.04);
+  outline: none;
+}
+.rhine-seek-toggle:active { transform: scale(0.96); }
+.rhine-seek-toggle svg { width: 15px; height: 15px; fill: currentColor; }
+
+/* 中段进度 */
+.rhine-seek-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 auto;
+  min-width: 120px;
+}
+.rhine-seek-now,
+.rhine-seek-total {
+  flex: 0 0 auto;
+  min-width: 36px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: color-mix(in srgb, var(--ink) 48%, transparent);
+}
+.rhine-seek-now { color: color-mix(in srgb, var(--ink) 84%, transparent); }
+.rhine-seek-track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 18px;
+  cursor: pointer;
+  touch-action: none;
+}
+.rhine-seek-track::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 16%, transparent);
+  transition: height 160ms ease, margin-top 160ms ease;
+}
+.rhine-seek-fill {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  height: 2px;
+  margin-top: -1px;
+  width: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 45%, transparent);
+  transition: height 160ms ease, margin-top 160ms ease;
+}
+.rhine-seek-knob {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 8px;
+  height: 8px;
+  margin: -4px 0 0 -4px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0;
+  transform: scale(0.6);
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+.rhine-seek:hover .rhine-seek-knob,
+.rhine-seek-track:focus-visible .rhine-seek-knob {
+  opacity: 1;
+  transform: scale(1);
+}
+.rhine-seek-track:hover::before,
+.rhine-seek-track:hover .rhine-seek-fill {
+  height: 4px;
+  margin-top: -2px;
+}
+.rhine-seek-track:focus-visible { outline: none; }
+
+/* 右：音量与模式 */
+.rhine-seek-extras {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  position: relative;
+}
+.rhine-volume { display: flex; align-items: center; gap: 2px; position: relative; }
+.rhine-volume-value {
+  min-width: 28px;
+  margin-left: -2px;
+  color: color-mix(in srgb, var(--ink) 62%, transparent);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .01em;
+  text-align: left;
+  pointer-events: none;
+}
+.rhine-volume input[type="range"] {
+  width: 0;
+  opacity: 0;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+  background: transparent;
+  transition: width 220ms ease, opacity 220ms ease;
+  pointer-events: none;
+}
+.rhine-volume:hover input[type="range"],
+.rhine-volume:focus-within input[type="range"] {
+  width: 72px;
+  opacity: 1;
+  pointer-events: auto;
+}
+.rhine-volume.is-muted .volume-wave { opacity: 0.25; }
+.settings-volume-value {
+  min-width: 34px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.rhine-seek-btn {
+  border: 0;
+  background: transparent;
+  color: color-mix(in srgb, var(--ink) 58%, transparent);
+  font: inherit;
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  padding: 7px 10px;
+  border-radius: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 150ms ease, color 150ms ease;
+}
+.rhine-seek-btn:hover,
+.rhine-seek-btn:focus-visible {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  color: var(--ink);
+  outline: none;
+}
+.rhine-seek-btn[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.rhine-scope-pop {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  min-width: 200px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 10px;
+  display: grid;
+  gap: 2px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.16);
+  z-index: 60;
+}
+.rhine-scope-pop[hidden] {
+  display: none;
+}
+.rhine-scope-title {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  opacity: 0.6;
+  padding: 2px 6px 6px;
+}
+.rhine-scope-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.rhine-scope-toggle {
+  flex: 0 0 auto;
+  margin: 0 0 6px;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+.rhine-scope-toggle:hover {
+  opacity: 1;
+  border-color: var(--accent);
+}
+.rhine-scope-toggle:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.rhine-scope-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.rhine-scope-option:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.rhine-scope-option input {
+  accent-color: var(--accent);
+  margin: 0;
+}
+.rhine-scope-option em {
+  margin-left: auto;
+  font-style: normal;
+  opacity: 0.5;
+  font-size: 11px;
+}
+
+.rhine-seek-toggle .seek-glyph-pause {
+  display: none;
+}
+.rhine-seek-toggle[aria-pressed="true"] .seek-glyph-play {
+  display: none;
+}
+.rhine-seek-toggle[aria-pressed="true"] .seek-glyph-pause {
+  display: block;
+}
+.rhine-volume {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.rhine-volume input[type="range"] {
+  width: 0;
+  opacity: 0;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+  background: transparent;
+  transition: width 220ms ease, opacity 220ms ease;
+  pointer-events: none;
+}
+.rhine-volume:hover input[type="range"],
+.rhine-volume:focus-within input[type="range"] {
+  width: 76px;
+  opacity: 1;
+  pointer-events: auto;
+}
+.rhine-volume.is-muted .volume-wave {
+  opacity: 0.25;
+}
+
+/* 底栏出现时：把整条底部导航（专辑步进、刻度、按键提示、流派）整体抬到底栏上方 */
+.music-app:has(#rhine-seek:not([hidden])) {
+  /* 底栏 70px + 26px 间隙：底部内容统一停在这条线上 */
+  --music-footer-bottom: 96px;
+  /* 计数器那块原本比按键提示高 35px，这里拉平，让它和提示一样距底栏 26px */
+  --music-navigation-offset: 0px;
+}
+/* 统计行保持原位，藏在底栏后面，避免和导航挤在一起 */
+.music-app:has(#rhine-seek:not([hidden])) .music-bottomline {
+  bottom: 13px;
+}
+/* 详情页内容整体上移，避免「上一张 / 下一张」被底栏压住 */
+.music-app:has(#rhine-seek:not([hidden])) #album-detail-content {
+  bottom: 124px;
+}
+@media (min-width: 1700px) {
+  .music-app:has(#rhine-seek:not([hidden])) #album-detail-content {
+    bottom: 147px;
+  }
+}
+
+/* 封面与歌名：按钮化后保持原来的排版观感 */
+.rhine-seek .rhine-seek-cover {
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  background: color-mix(in srgb, var(--ink) 10%, transparent);
+  transition: transform 160ms ease, box-shadow 160ms ease;
+}
+.rhine-seek .rhine-seek-cover:hover,
+.rhine-seek .rhine-seek-cover:focus-visible {
+  transform: scale(1.05);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.36);
+  outline: none;
+}
+.rhine-seek .rhine-seek-meta {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rhine-seek .rhine-seek-meta:hover b,
+.rhine-seek .rhine-seek-meta:focus-visible b {
+  color: var(--accent);
+  outline: none;
+}
+
+
+/* 晨雾：底部压一层浅色渐隐，交界处不用深色描边 */
+.music-app[data-theme="day"] .rhine-seek {
+  background: linear-gradient(to top, color-mix(in srgb, #f7f3ec 72%, transparent), transparent 96%);
+  border-top-color: color-mix(in srgb, #ffffff 55%, transparent);
+}
+.rhine-seek-quality {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  font-size: 9.5px;
+  letter-spacing: .08em;
+  white-space: nowrap;
+  color: color-mix(in srgb, var(--ink) 48%, transparent);
+}
+.rhine-seek-quality[hidden] { display: none; }

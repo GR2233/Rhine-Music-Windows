@@ -1,0 +1,6 @@
+#selection-total.music-rolling-number,
+#genre-total.music-rolling-number {
+  display: inline-flex;
+  vertical-align: baseline;
+  font-variant-numeric: tabular-nums;
+}
