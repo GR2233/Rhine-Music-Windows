@@ -8,6 +8,22 @@
 >
 > 本项目是 [RonaldDeng / Rhine-Music-Demo](https://github.com/RonaldDeng/Rhine-Music-Demo) V0.6.1 的 Windows 衍生版，由 [GR2233](https://github.com/GR2233) 独立维护。它不是 RonaldDeng 维护的 macOS 主线，也不代表上游作者参与、认可或提供支持。上游版本、作者署名和 MIT 许可继续保留。
 
+## 界面
+
+| 月影 | 晨雾 |
+| --- | --- |
+| ![月影主题的三维专辑架](docs/media/v0.7.0/shelf-night.jpg) | ![晨雾主题的三维专辑架](docs/media/v0.7.0/shelf-morning.jpg) |
+
+| 专辑详情 | 全屏歌词 |
+| --- | --- |
+| ![专辑详情页](docs/media/v0.7.0/detail.jpg) | ![全屏歌词界面](docs/media/v0.7.0/lyrics.jpg) |
+
+| 缩略图总览 | 外观与画质 |
+| --- | --- |
+| ![专辑架缩略图总览](docs/media/v0.7.0/overview.jpg) | ![外观、主题和画面质量设置](docs/media/v0.7.0/settings.jpg) |
+
+截图来自 V0.7.0 Windows 构建；专辑架、总览和设置使用内置演示封面，详情与歌词使用在线曲目，不包含账号或私人曲库信息。完整说明见 [配图说明](docs/media/v0.7.0/README.md)。
+
 ## 功能
 
 - **本地音乐**：扫描本地文件夹，按流派、歌手或专辑名浏览；支持封面、曲目、专辑介绍和制作信息。
@@ -20,14 +36,13 @@
 
 ## 与上游的主要差异
 
-| 项目 | 本仓库 |
-| --- | --- |
-| 平台 | Windows 10／11 x64，WebView2 外壳 |
-| 在线音源 | 增加 QQ 音乐、网易云音乐及其账号管理 |
-| 歌单范围 | 网易云模式只载入自己创建的歌单 |
-| 大曲库 | 增加文件位置索引、播放尺缓存和封面快速层 |
-| 发布形态 | Windows 便携版、更新脚本与独立数据目录 |
-| 未包含 | macOS CoreAudio、原生 macOS 打包与上游的 macOS 发布流程 |
+| 项目   | 本仓库                                        |
+| ---- | ------------------------------------------ |
+| 平台   | Windows 10／11 x64，WebView2 外壳              |
+| 在线音源 | 增加 QQ 音乐、网易云音乐及其账号管理                       |
+| 大曲库  | 增加文件位置索引、播放尺缓存和封面快速层                       |
+| 发布形态 | Windows 便携版、更新脚本与独立数据目录                    |
+| 未包含  | macOS CoreAudio、原生 macOS 打包与上游的 macOS 发布流程 |
 
 上游的 macOS 使用方式、设计说明和完整功能请阅读 [上游 README](README.upstream.md)。
 
