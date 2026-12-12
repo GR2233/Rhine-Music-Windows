@@ -120,10 +120,11 @@ export function imageMime(file) {
 }
 
 /**
- * Deep layout: only the deepest folder with audio becomes an album; level-2
- * folders are always per-track singles. Legacy layout keeps the old "one
- * nested folder = one album" behavior for fixture tests and old indexes.
- * Source files stay read-only either way.
+ * Deep layout: the first folder under the root is the genre column; every
+ * leaf folder below it is an album, even when it contains only one track.
+ * Loose tracks beside subfolders stay per-track singles. Legacy layout keeps
+ * the old "one nested folder = one album" behavior for fixture tests and old
+ * indexes. Source files stay read-only either way.
  */
 export async function walkAlbums(root, excluded = new Set(), signal = undefined, onProgress = undefined, layout = 'deep') {
   const skipped = []
@@ -231,10 +232,10 @@ export async function walkAlbums(root, excluded = new Set(), signal = undefined,
           local.push({ folder, tracks, cover: images[0] ? path.join(folder, images[0].name) : undefined })
         }
       } else {
-        // 1 级目录只负责分组，2 级目录固定逐首；更深一层只有真正的最深目录才成张。
-        // 一级、二级文件夹逐首拆单曲，仍归在同一个一级分类列；
-        // 三级及更深以最末级文件夹为专辑，混合文件夹里的散歌仍逐首显示。
-        const split = depth <= 2 || nested.length > 0 || tracks.length === 1
+        // 一级目录是流派列，只负责归类；从二级开始，真正的最末级文件夹
+        // 就是专辑，里面只有一首歌也算一张专辑。若某个目录既有散歌又有
+        // 子目录，散歌逐首显示，子目录继续按各自的最末级成张。
+        const split = depth <= 1 || nested.length > 0
         if (split) {
           for (const file of tracks) local.push(single(file))
         } else {
@@ -315,7 +316,7 @@ const numberOrUndefined = (value) => Number.isFinite(value) && value > 0 ? value
 /** First path segment under the music root, used as the shelf category. */
 function categoryOf(root, folder) {
   const relative = path.relative(root, folder)
-  if (!relative) return '根目录单曲'
+  if (!relative) return path.basename(root) || '根目录单曲'
   return relative.split(path.sep)[0] || '根目录单曲'
 }
 
@@ -362,8 +363,8 @@ function groupFolder(album, mode, category, layout = 'deep') {
 
   const cards = []
 
-  if (mode === 'folder' && layout === 'deep') {
-    // 文件夹/深度规则已经在 walkAlbums 和 readAlbum 里定好，不能再按歌手或标签二次拆并。
+  if (layout === 'deep') {
+    // 深度目录规则已经决定了专辑边界和标题，不能再按标签或歌手二次拆并。
     cards.push({ id: album.id, title: album.title, artist: album.artist, tracks })
   } else if (mode === 'track') {
     for (const track of tracks) {

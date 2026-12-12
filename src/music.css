@@ -3130,11 +3130,11 @@ html:is([data-rhine-source=qq], [data-rhine-source=netease]) #root-switch-wrap {
 .music-app[data-theme=day] .locate-fog-layer { background-color: #d8d0c4; }
 .music-app[data-locate-fog=out] .locate-fog-sides {
   opacity: 1;
-  transition: opacity .38s ease-out;
+  transition: opacity .14s ease-out;
 }
 .music-app[data-locate-fog=out] .locate-fog-base {
   opacity: 1;
-  transition: opacity .62s ease-in;
+  transition: opacity .18s ease-in;
 }
 .music-app[data-locate-fog=in] .locate-fog-base {
   opacity: 0;

@@ -343,7 +343,7 @@ test('album introductions follow matched release-group links, retain attribution
   assert.equal(store.enrichPromise, null, 'empty enrichment queues do not leave a stale in-flight promise')
 })
 
-test('albums stop at the deepest audio folder while levels 1 and 2 stay per-track singles', async (t) => {
+test('albums stop at the deepest audio folder while the first level stays the genre column', async (t) => {
   const { root, store } = await fixture(t, {
     albumLayout: 'deep',
     metadataParser: async (file) => ({
@@ -351,12 +351,15 @@ test('albums stop at the deepest audio folder while levels 1 and 2 stay per-trac
       format: {},
     }),
   })
+  store.config.grouping = 'album'
   const writeTracks = async (relative, names) => {
     const folder = path.join(root, relative)
     await fs.mkdir(folder, { recursive: true })
     for (const name of names) await fs.writeFile(path.join(folder, name), Buffer.from('fixture'))
   }
+  await writeTracks('', ['root.mp3'])
   await writeTracks('Album', ['x.mp3', 'y.mp3'])
+  await writeTracks('Genre/OnlyOne', ['only.mp3'])
   await writeTracks(path.join('Artist', 'Level2'), ['a.mp3', 'b.mp3'])
   await writeTracks(path.join('Artist', 'Level2', 'Deep'), ['c.mp3', 'd.mp3'])
   await writeTracks(path.join('Artist', 'Level2', 'Mixed'), ['loose.mp3'])
@@ -364,12 +367,20 @@ test('albums stop at the deepest audio folder while levels 1 and 2 stay per-trac
   await store.scan()
   const albums = store.snapshot().albums
   const at = (...parts) => albums.filter((album) => path.resolve(album.folder) === path.resolve(root, ...parts))
+  const rootTracks = at()
+  assert.equal(rootTracks.length, 1, 'a track in the root folder stays one single')
+  assert.equal(rootTracks[0].title, 'Tag Album')
+  assert.equal(rootTracks[0].rawGenres[0], path.basename(root), 'root tracks use the root folder as their genre')
   const level1 = at('Album')
   assert.equal(level1.length, 2, 'a level-1 folder is split into one entry per track')
   assert.ok(level1.every((album) => album.tracks.length === 1 && album.title === 'Tag Album'))
   assert.equal(new Set(level1.map((album) => album.genreId)).size, 1, 'all tracks stay in the same folder column')
+  const onlyOne = at('Genre', 'OnlyOne')
+  assert.equal(onlyOne.length, 1, 'a leaf album with one track is still one album')
+  assert.equal(onlyOne[0].tracks.length, 1)
+  assert.equal(onlyOne[0].title, 'OnlyOne', 'a one-track album uses its folder name')
   const level2 = at('Artist', 'Level2')
-  assert.equal(level2.length, 2, 'level-2 folder is split into one entry per track')
+  assert.equal(level2.length, 2, 'a level-2 folder with subfolders keeps loose tracks as singles')
   assert.ok(level2.every((album) => album.tracks.length === 1 && album.title === 'Tag Album'))
   const deep = at('Artist', 'Level2', 'Deep')
   assert.equal(deep.length, 1, 'a deepest folder below level 2 remains one album')
@@ -382,7 +393,7 @@ test('albums stop at the deepest audio folder while levels 1 and 2 stay per-trac
   const further = at('Artist', 'Level2', 'Mixed', 'Further')
   assert.equal(further.length, 1)
   assert.equal(further[0].tracks.length, 1)
-  assert.equal(further[0].title, 'Tag Album')
+  assert.equal(further[0].title, 'Further', 'a one-track leaf uses its folder name')
 })
 
 test('last scan diagnostics are saved and visible after reopening the library', async (t) => {
