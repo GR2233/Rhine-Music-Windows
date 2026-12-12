@@ -5,13 +5,15 @@ import os from 'node:os'
 import { promises as fs } from 'node:fs'
 import { MusicLibraryStore } from './music-library.mjs'
 import { createMusicServer, parseRange } from './music-server.mjs'
+import { repairWavText } from './wav-tags.mjs'
 
 async function fixture(t, options = {}) {
   const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'rhine-music-test-'))
   t.after(() => fs.rm(temporary, { force: true, recursive: true }))
   const root = path.join(temporary, 'music')
   await fs.mkdir(root)
-  const store = await new MusicLibraryStore({ dataDir: path.join(temporary, 'index'), defaultRoots: [root], ...options }).init()
+  const store = await new MusicLibraryStore({ dataDir: path.join(temporary, 'index'), defaultRoots: [root], albumLayout: 'legacy', ...options }).init()
+  store.config.scanWorkers = 1
   return { temporary, root, store }
 }
 
@@ -32,6 +34,77 @@ function wavFixture() {
   bytes.writeUInt16LE(2, 32); bytes.writeUInt16LE(16, 34); bytes.write('data', 36); bytes.writeUInt32LE(dataSize, 40)
   return bytes
 }
+
+function wavWithInfo(tags) {
+  const sampleRate = 8000
+  const dataSize = 1600
+  const infoParts = [Buffer.from('INFO')]
+  for (const [id, value] of Object.entries(tags)) {
+    const raw = Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'latin1')
+    const chunk = Buffer.alloc(8 + raw.length + (raw.length % 2))
+    chunk.write(id, 0)
+    chunk.writeUInt32LE(raw.length, 4)
+    raw.copy(chunk, 8)
+    infoParts.push(chunk)
+  }
+  const info = Buffer.concat(infoParts)
+  const list = Buffer.alloc(8 + info.length)
+  list.write('LIST', 0); list.writeUInt32LE(info.length, 4); info.copy(list, 8)
+  const fmt = Buffer.alloc(24)
+  fmt.write('fmt ', 0); fmt.writeUInt32LE(16, 4); fmt.writeUInt16LE(1, 8); fmt.writeUInt16LE(1, 10)
+  fmt.writeUInt32LE(sampleRate, 12); fmt.writeUInt32LE(sampleRate * 2, 16); fmt.writeUInt16LE(2, 20); fmt.writeUInt16LE(16, 22)
+  const data = Buffer.alloc(8 + dataSize)
+  data.write('data', 0); data.writeUInt32LE(dataSize, 4)
+  const bytes = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(4), Buffer.from('WAVE'), fmt, list, data])
+  bytes.writeUInt32LE(bytes.length - 8, 4)
+  return bytes
+}
+
+test('WAV INFO tags decoded as latin1 are restored from GB18030 bytes', async (t) => {
+  assert.equal(repairWavText('ÖÐÎÄ¸èÃû'), '中文歌名')
+  assert.equal(repairWavText('Café'), 'Café')
+  assert.equal(repairWavText('Motörhead'), 'Motörhead')
+  assert.equal(repairWavText('中文歌名'), '中文歌名')
+
+  const { root, store } = await fixture(t)
+  const folder = await fakeAlbum(root, 'GBK WAV', [])
+  const tags = {
+    INAM: Buffer.from('D6D0CEC4B8E8C3FB', 'hex'),
+    IART: Buffer.from('D6D0CEC4B8E8CAD6', 'hex'),
+    IPRD: Buffer.from('D6D0CEC4D7A8BCAD', 'hex'),
+  }
+  await fs.writeFile(path.join(folder, '1-01 song.wav'), wavWithInfo(tags))
+  await fs.writeFile(path.join(folder, '1-02 song.wav'), wavWithInfo(tags))
+  store.config.grouping = 'album'
+  await store.scan()
+  const album = store.snapshot().albums[0]
+  assert.equal(album.tracks[0].title, '中文歌名')
+  assert.equal(album.tracks[0].artist, '中文歌手')
+  assert.equal(album.title, '中文专辑')
+})
+
+test('stopping a scan keeps the previous index online and returns promptly', async (t) => {
+  const { root, store } = await fixture(t)
+  const folder = await fakeAlbum(root, 'Existing Album', [])
+  await fs.writeFile(path.join(folder, 'song.wav'), wavFixture())
+  await store.scan()
+  const existingId = store.snapshot().albums[0]?.id
+  assert.ok(existingId)
+  for (let index = 0; index < 800; index += 1) await fs.mkdir(path.join(root, `bulk-${index}`))
+
+  const pending = store.scan()
+  const started = Date.now()
+  while (store.scanStatus.progress?.phase === 'walk' && (store.scanStatus.progress.done ?? 0) === 0 && Date.now() - started < 1000) {
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  const stoppedAt = Date.now()
+  await store.stopScan()
+  await pending
+  const state = store.snapshot()
+  assert.equal(state.roots[0].status, 'online')
+  assert.ok(state.albums.some((album) => album.id === existingId))
+  assert.ok(Date.now() - stoppedAt < 5000)
+})
 
 test('real WAV parsing exposes duration, lossless technical metadata, and byte-accurate Range playback', async (t) => {
   const { root, store, temporary } = await fixture(t)
@@ -127,12 +200,13 @@ test('v3 metadata upgrades from the saved index without source reparsing and der
   }
   await store.saveIndex()
   reads = 0
-  const restored = await new MusicLibraryStore({ dataDir: store.dataDir, metadataParser }).init()
+  const restored = await new MusicLibraryStore({ dataDir: store.dataDir, metadataParser, albumLayout: 'legacy' }).init()
+  restored.config.scanWorkers = 1
   assert.deepEqual(JSON.parse(JSON.stringify(restored.snapshot().albums)), before.albums, 'cached library remains available before the startup scan')
   await restored.scan()
   assert.equal(reads, 0, 'v3 contains the same parsed tag schema; do not re-read source tags merely for v4 routes')
   assert.deepEqual(JSON.parse(JSON.stringify(restored.snapshot().albums)), before.albums, 'technical fields, local credits and album identity survive migration')
-  assert.ok(restored.index.albums[0].tracks.every((track) => track._metadataVersion === 4))
+  assert.ok(restored.index.albums[0].tracks.every((track) => track._metadataVersion >= 4))
   const snapshot = restored.snapshot()
   const [flac, dsd] = snapshot.albums[0].tracks
   assert.equal(flac.decodedAudioUrl, `/api/decoded-audio/${flac.id}`)
@@ -169,6 +243,7 @@ test('folder covers override embedded art; removing a cover reveals cached or ne
   store.index.albums[0].tracks[0]._metadataVersion = 3
   await fs.unlink(cover)
   await store.scan()
+
   assert.equal(store.artworkFile(album.id).embedded, true)
   assert.deepEqual(await fs.readFile(store.artworkFile(album.id).path), embedded)
 })
@@ -266,6 +341,74 @@ test('album introductions follow matched release-group links, retain attribution
   await store.enrich()
   assert.equal(requests.length, 4, 'automatic enrichment does not refetch a cached match')
   assert.equal(store.enrichPromise, null, 'empty enrichment queues do not leave a stale in-flight promise')
+})
+
+test('albums stop at the deepest audio folder while levels 1 and 2 stay per-track singles', async (t) => {
+  const { root, store } = await fixture(t, {
+    albumLayout: 'deep',
+    metadataParser: async (file) => ({
+      common: { album: 'Tag Album', title: path.parse(file).name, artist: 'Artist' },
+      format: {},
+    }),
+  })
+  const writeTracks = async (relative, names) => {
+    const folder = path.join(root, relative)
+    await fs.mkdir(folder, { recursive: true })
+    for (const name of names) await fs.writeFile(path.join(folder, name), Buffer.from('fixture'))
+  }
+  await writeTracks('Album', ['x.mp3', 'y.mp3'])
+  await writeTracks(path.join('Artist', 'Level2'), ['a.mp3', 'b.mp3'])
+  await writeTracks(path.join('Artist', 'Level2', 'Deep'), ['c.mp3', 'd.mp3'])
+  await writeTracks(path.join('Artist', 'Level2', 'Mixed'), ['loose.mp3'])
+  await writeTracks(path.join('Artist', 'Level2', 'Mixed', 'Further'), ['e.mp3'])
+  await store.scan()
+  const albums = store.snapshot().albums
+  const at = (...parts) => albums.filter((album) => path.resolve(album.folder) === path.resolve(root, ...parts))
+  const level1 = at('Album')
+  assert.equal(level1.length, 2, 'a level-1 folder is split into one entry per track')
+  assert.ok(level1.every((album) => album.tracks.length === 1 && album.title === 'Tag Album'))
+  assert.equal(new Set(level1.map((album) => album.genreId)).size, 1, 'all tracks stay in the same folder column')
+  const level2 = at('Artist', 'Level2')
+  assert.equal(level2.length, 2, 'level-2 folder is split into one entry per track')
+  assert.ok(level2.every((album) => album.tracks.length === 1 && album.title === 'Tag Album'))
+  const deep = at('Artist', 'Level2', 'Deep')
+  assert.equal(deep.length, 1, 'a deepest folder below level 2 remains one album')
+  assert.equal(deep[0].tracks.length, 2)
+  assert.equal(deep[0].title, 'Deep', 'multi-track album uses its folder name')
+  const mixed = at('Artist', 'Level2', 'Mixed')
+  assert.equal(mixed.length, 1, 'loose tracks beside subfolders stay singles')
+  assert.equal(mixed[0].tracks.length, 1)
+  assert.equal(mixed[0].title, 'Tag Album')
+  const further = at('Artist', 'Level2', 'Mixed', 'Further')
+  assert.equal(further.length, 1)
+  assert.equal(further[0].tracks.length, 1)
+  assert.equal(further[0].title, 'Tag Album')
+})
+
+test('last scan diagnostics are saved and visible after reopening the library', async (t) => {
+  const { temporary, root, store } = await fixture(t, {
+    albumLayout: 'deep',
+    metadataParser: async (file) => ({
+      common: { album: 'Persisted Album', title: path.parse(file).name, artist: 'Artist' },
+      format: {},
+    }),
+  })
+  const folder = path.join(root, 'Persisted')
+  await fs.mkdir(folder, { recursive: true })
+  await fs.writeFile(path.join(folder, '01.mp3'), Buffer.from('fixture'))
+  await store.scan()
+  assert.equal(store.scanStatus.diagnostics.length, 1)
+  assert.ok(store.scanStatus.finishedAt)
+
+  const reopened = await new MusicLibraryStore({
+    dataDir: path.join(temporary, 'index'),
+    defaultRoots: [root],
+    albumLayout: 'deep',
+  }).init()
+  assert.equal(reopened.scanStatus.running, false)
+  assert.equal(reopened.scanStatus.diagnostics.length, 1)
+  assert.equal(reopened.scanStatus.diagnostics[0].path, root)
+  assert.ok(reopened.scanStatus.finishedAt)
 })
 
 test('Range validation rejects malformed and multipart requests and clips an excessive end', () => {

@@ -118,14 +118,18 @@ export interface LibraryRoot {
 export interface MusicScanDiagnostics {
   path: string;
   status: "online" | "offline";
+  aborted?: boolean;
   albums: number;
   tracks: number;
   folders?: number;
   error?: string;
   code?: string;
   skipped?: { path: string; reason: "hidden" | "excluded" | "symlink" | "no-audio"; files?: number }[];
+  skippedTotal?: number;
   unreadable?: { path: string; code?: string; message?: string }[];
+  unreadableTotal?: number;
   unknownExtensions?: { ext: string; count: number }[];
+  durationMs?: number;
 }
 
 export interface MusicLibrary {
@@ -143,9 +147,11 @@ export interface MusicLibrary {
     finishedAt?: string;
     error?: string;
     diagnostics?: MusicScanDiagnostics[];
+    /** 已发出终止请求，正在收尾。 */
+    stopping?: boolean;
     /** 用户主动终止的扫描：已扫到的曲目保留，可以继续。 */
     stopped?: boolean;
-    progress?: { phase: "walk" | "read"; done: number; total: number };
+    progress?: { phase: "walk" | "read"; done: number; total: number; folders?: number };
   };
   polish?: {
     running: boolean;

@@ -4252,14 +4252,23 @@ function updateScanStatus() {
   const syncLabel = document.querySelector<HTMLElement>("#sync-library-text");
   if (syncButton && syncLabel) {
     // 扫描进行中时，这个按钮就是「终止」。
-    syncButton.disabled = false;
-    syncLabel.textContent = library.scan.running ? "终止" : "同步";
-    syncButton.title = library.scan.running
-      ? "终止当前扫描，已扫到的曲目会保留"
-      : "重新扫描音乐文件夹，把新增、删除和改动过的歌曲同步进来";
+    syncButton.disabled = !!library.scan.stopping;
+    syncLabel.textContent = library.scan.stopping ? "正在终止…" : library.scan.running ? "终止" : "同步";
+    syncButton.title = library.scan.stopping
+      ? "正在停止扫描并收尾"
+      : library.scan.running
+        ? "终止当前扫描，已扫到的曲目会保留"
+        : "重新扫描音乐文件夹，把新增、删除和改动过的歌曲同步进来";
   }
   const stopButton = document.querySelector<HTMLButtonElement>("#scan-stop");
-  if (stopButton) stopButton.hidden = !library.scan.running;
+  if (stopButton) {
+    stopButton.hidden = !library.scan.running;
+    stopButton.disabled = !!library.scan.stopping;
+    stopButton.textContent = library.scan.stopping ? "正在终止…" : "终止扫描";
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-action=scan], [data-action=rescan]")) {
+    button.disabled = !!library.scan.stopping;
+  }
   const resumeButton = document.querySelector<HTMLButtonElement>("#scan-resume");
   if (resumeButton) resumeButton.hidden = !(library.scan.stopped && !library.scan.running);
   for (const [id, count] of [["library-album-count", library.albums.length], ["library-track-count", library.albums.reduce((n, a) => n + a.tracks.length, 0)], ["library-genre-count", library.genres.filter(g => library.albums.some(a => a.genreId === g.id)).length]] as const) {
@@ -4268,9 +4277,12 @@ function updateScanStatus() {
   }
   const el = document.querySelector("#scan-status");
   if (el)
-    el.textContent = library.scan.running
+    el.textContent = library.scan.stopping
+      ? "正在终止扫描…"
+      : library.scan.running
       ? (() => {
           const progress = library.scan.progress;
+          if (progress?.phase === "walk" && progress.folders) return `正在扫描目录 · 已找到 ${progress.folders} 个文件夹`;
           if (!progress || !progress.total) return "正在扫描目录…";
           return `正在扫描 · 已读 ${progress.done} / ${progress.total} 首`;
         })()
@@ -4309,47 +4321,88 @@ const SKIP_REASONS: Record<string, string> = {
 function renderScanDiagnostics() {
   const box = document.querySelector("#scan-diagnostics");
   if (!box) return;
-  const rows = library.scan?.diagnostics;
-  if (!rows || !rows.length) {
+  const scan = library.scan;
+  const rows = scan?.diagnostics ?? [];
+  if (!rows.length && !scan?.error) {
     box.innerHTML = "";
     return;
   }
-  const reasonCounts = new Map<string, number>();
-  let skippedTotal = 0;
-  let unreadableTotal = 0;
-  const extCounts = new Map<string, number>();
-  for (const row of rows) {
-    for (const item of row.skipped ?? []) {
-      skippedTotal += 1;
-      reasonCounts.set(item.reason, (reasonCounts.get(item.reason) ?? 0) + 1);
-    }
-    unreadableTotal += row.unreadable?.length ?? 0;
-    for (const item of row.unknownExtensions ?? []) extCounts.set(item.ext, (extCounts.get(item.ext) ?? 0) + item.count);
-  }
-  const summary = [
-    `${rows.reduce((n, r) => n + r.albums, 0)} 专辑`,
-    `${rows.reduce((n, r) => n + (r.tracks ?? 0), 0)} 曲目`,
-    skippedTotal ? `跳过 ${skippedTotal} 个目录` : "",
-    unreadableTotal ? `${unreadableTotal} 个目录读不了` : "",
-  ].filter(Boolean).join(" · ");
+  const wasOpen = !!box.querySelector<HTMLDetailsElement>("details")?.open;
+  const number = (value: number) => value.toLocaleString("zh-CN");
+  const durationText = (ms: number) => {
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    const seconds = Math.max(0, Math.round(ms / 1000));
+    if (seconds < 60) return `${seconds} 秒`;
+    const minutes = Math.floor(seconds / 60);
+    const rest = seconds % 60;
+    return rest ? `${minutes} 分 ${rest} 秒` : `${minutes} 分`;
+  };
+  const albums = rows.reduce((n, row) => n + row.albums, 0);
+  const tracks = rows.reduce((n, row) => n + (row.tracks ?? 0), 0);
+  const folders = rows.reduce((n, row) => n + (row.folders ?? 0), 0);
+  const skippedTotal = rows.reduce((n, row) => n + (row.skippedTotal ?? row.skipped?.length ?? 0), 0);
+  const unreadableTotal = rows.reduce((n, row) => n + (row.unreadableTotal ?? row.unreadable?.length ?? 0), 0);
+  const offline = rows.filter((row) => row.status === "offline").length;
+  const startedAt = scan?.startedAt ? Date.parse(scan.startedAt) : 0;
+  const finishedAt = scan?.finishedAt ? Date.parse(scan.finishedAt) : 0;
+  const durationMs = startedAt && finishedAt ? Math.max(0, finishedAt - startedAt) : 0;
+  const state = scan?.stopping
+    ? { label: "正在停止", tone: "busy" }
+    : scan?.running
+      ? { label: "扫描中", tone: "busy" }
+      : scan?.error || offline
+        ? { label: "有异常", tone: "bad" }
+        : skippedTotal || unreadableTotal
+          ? { label: "有提示", tone: "warn" }
+          : { label: "正常", tone: "ok" };
+  const summary = `${number(albums)} 专辑 · ${number(tracks)} 曲目`;
+  const overview = `<div class="scan-diag-overview"><span><b>${number(folders)}</b> 扫描目录</span><span><b>${number(skippedTotal)}</b> 跳过</span><span><b>${number(unreadableTotal)}</b> 读取失败</span>${durationMs ? `<span>耗时 <b>${esc(durationText(durationMs))}</b></span>` : ""}</div>`;
 
   const rootBlocks = rows.map((row) => {
-    const lines: string[] = [];
-    lines.push(`<p class="scan-diag-root"><b>${esc(row.path)}</b> ${row.status === "online" ? (row.folders !== undefined ? `扫描了 ${row.folders} 个目录，得到 ${row.albums} 张专辑 / ${row.tracks} 首` : "") : `<span class="scan-diag-bad">读取失败：${esc(row.error || "未知错误")}${row.code ? `（${esc(row.code)}）` : ""}</span>`}</p>`);
-    const skipped = (row.skipped ?? []).slice(0, 8);
-    if (skipped.length)
-      lines.push(`<ul class="scan-diag-list">${skipped.map((item) => `<li><span class="scan-diag-why">${esc(SKIP_REASONS[item.reason] ?? item.reason)}</span>${esc(item.path)}${item.files ? `<small>（${item.files} 个文件）</small>` : ""}</li>`).join("")}</ul>`);
-    if ((row.skipped?.length ?? 0) > skipped.length) lines.push(`<p class="scan-diag-more">还有 ${(row.skipped?.length ?? 0) - skipped.length} 个被跳过的目录未列出</p>`);
-    const bad = (row.unreadable ?? []).slice(0, 6);
-    if (bad.length)
-      lines.push(`<ul class="scan-diag-list scan-diag-bad">${bad.map((item) => `<li>${esc(item.path)} — ${esc(item.message || item.code || "无法读取")}</li>`).join("")}</ul>`);
+    const skipped = row.skipped ?? [];
+    const unreadable = row.unreadable ?? [];
+    const skippedCount = row.skippedTotal ?? skipped.length;
+    const unreadableCount = row.unreadableTotal ?? unreadable.length;
+    const rootState = row.aborted
+      ? { label: "已终止", tone: "warn" }
+      : row.status === "offline"
+        ? { label: "离线", tone: "bad" }
+        : skippedCount || unreadableCount
+          ? { label: "有提示", tone: "warn" }
+          : { label: "正常", tone: "ok" };
+    const meta = [
+      row.folders !== undefined ? `${number(row.folders)} 个目录` : "",
+      `${number(row.albums)} 张专辑`,
+      `${number(row.tracks)} 首`,
+      row.durationMs ? `${esc(durationText(row.durationMs))}` : "",
+    ].filter(Boolean).join(" · ");
+    const lines: string[] = [
+      `<article class="scan-diag-rootcard"><div class="scan-diag-root-head"><span class="scan-diag-root-name" title="${esc(row.path)}">${esc(row.path)}</span><span class="scan-diag-pill ${rootState.tone}">${rootState.label}</span></div><p class="scan-diag-root-meta">${meta}</p>`,
+    ];
+    if (row.status === "offline") {
+      lines.push(`<p class="scan-diag-bad">读取失败：${esc(row.error || "未知错误")}${row.code ? `（${esc(row.code)}）` : ""}</p>`);
+    } else if (row.aborted) {
+      lines.push(`<p class="scan-diag-more">扫描已终止，保留上次结果。</p>`);
+    }
+    const shownSkipped = skipped.slice(0, 8);
+    if (shownSkipped.length)
+      lines.push(`<div class="scan-diag-group"><h4>跳过的目录 <small>${number(skippedCount)} 个${skippedCount > shownSkipped.length ? ` · 显示前 ${shownSkipped.length} 个` : ""}</small></h4><ul class="scan-diag-list">${shownSkipped.map((item) => `<li><span class="scan-diag-why">${esc(SKIP_REASONS[item.reason] ?? item.reason)}</span><span class="scan-diag-path">${esc(item.path)}${item.files ? `<small>（${item.files} 个文件）</small>` : ""}</span></li>`).join("")}</ul></div>`);
+    const shownBad = unreadable.slice(0, 6);
+    if (shownBad.length)
+      lines.push(`<div class="scan-diag-group"><h4>读取失败的目录 <small>${number(unreadableCount)} 个</small></h4><ul class="scan-diag-list scan-diag-bad">${shownBad.map((item) => `<li><span class="scan-diag-path">${esc(item.path)}</span> — ${esc(item.message || item.code || "无法读取")}</li>`).join("")}</ul></div>`);
     const exts = row.unknownExtensions ?? [];
     if (exts.length)
-      lines.push(`<p class="scan-diag-more">未识别的扩展名：${exts.map((item) => `${esc(item.ext)} ×${item.count}`).join("、")}</p>`);
+      lines.push(`<p class="scan-diag-ext">未识别的扩展名：${exts.map((item) => `<span>${esc(item.ext)} ×${item.count}</span>`).join("、")}</p>`);
+    if (row.status === "online" && !row.aborted && !skipped.length && !unreadable.length && !exts.length)
+      lines.push(`<p class="scan-diag-ok">未发现跳过或读取失败的目录</p>`);
+    lines.push(`</article>`);
     return lines.join("");
   }).join("");
 
-  box.innerHTML = `<details class="settings-disclosure scan-diag"><summary>扫描诊断 <small>${esc(summary)}</small></summary>${rootBlocks}<p class="scan-diag-note">常见原因：扩展名不在支持列表（.mp3 .flac .wav .ape .wv .wma .m4a .mp4 .aac .ogg .opus .aiff .aif .alac .dsf .dff）、目录是快捷方式，或者文件名没有真正的扩展名。</p></details>`;
+  const empty = !rows.length && scan?.error
+    ? `<div class="scan-diag-rootcard"><p class="scan-diag-bad">${esc(scan.error)}</p></div>`
+    : "";
+  box.innerHTML = `<details class="settings-disclosure scan-diag"${wasOpen ? " open" : ""}><summary><span class="scan-diag-name">扫描诊断</span><span class="scan-diag-state ${state.tone}">${state.label}</span><small>${esc(summary)}</small></summary>${overview}${empty}${rootBlocks}<details class="scan-diag-help"><summary>支持格式与排查</summary><p>支持 .mp3 .flac .wav .ape .wv .wma .m4a .mp4 .aac .ogg .opus .aiff .aif .alac .dsf .dff。</p><p>常见原因：扩展名不在支持列表、目录是快捷方式，或者文件名没有真正的扩展名。</p></details></details>`;
 }
 function renderSearchPanel() {
   $("#panel-body").innerHTML =
