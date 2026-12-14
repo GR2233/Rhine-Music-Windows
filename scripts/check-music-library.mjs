@@ -1,10 +1,12 @@
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import os from 'node:os'
 import { promises as fs } from 'node:fs'
 import { MusicLibraryStore } from './music-library.mjs'
 import { createMusicServer, parseRange } from './music-server.mjs'
+import { createDsdFixture } from './fixtures/dsd.mjs'
 import { repairWavText } from './wav-tags.mjs'
 
 async function fixture(t, options = {}) {
@@ -273,7 +275,7 @@ test('DSD is indexed without promising browser playback, and overlapping scans c
   let reads = 0
   const gate = new Promise((resolve) => { release = resolve })
   const { root, store } = await fixture(t, { metadataParser: async () => { reads += 1; await gate; return { common: {}, format: { codec: 'DSD', sampleRate: 2822400 } } } })
-  await fakeAlbum(root, 'DSD', ['01.dsf', '02.dff'])
+  await fakeAlbum(root, 'Genre/DSD', ['01.dsf', '02.dff'])
   const first = store.scan()
   const second = store.scan()
   release()
@@ -284,6 +286,27 @@ test('DSD is indexed without promising browser playback, and overlapping scans c
   const reloaded = await new MusicLibraryStore({ dataDir: store.dataDir }).init()
   assert.equal(reloaded.snapshot().albums.length, 1, 'cached library is available before another scan')
   assert.deepEqual(reloaded.snapshot().albums[0].tracks.map((track) => track.localDecodable), [true, true], 'DSF and DFF are immediately available through local decoding after startup')
+})
+
+test('DSF and padded DFF keep their duration and sample rate with one or two scan workers', async t => {
+  for (const workers of [1, 2]) {
+    const { root, store } = await fixture(t)
+    store.config.scanWorkers = workers
+    t.after(() => store.metadataPool?.close())
+    for (const format of ['dsf', 'dff']) {
+      const { buffer } = createDsdFixture({ format, duration: 0.25 })
+      await fs.writeFile(path.join(root, '01.' + format.toUpperCase()), buffer)
+    }
+    await Promise.all([store.scan(), store.scan()])
+    const tracks = store.snapshot().albums.flatMap(album => album.tracks)
+    assert.deepEqual(tracks.map(track => track.format).sort(), ['DFF', 'DSF'])
+    for (const track of tracks) {
+      assert.equal(track.sampleRate, 2822400)
+      assert.equal(track.duration, 0.25)
+      assert.equal(track.localDecodable, true)
+      assert.equal(track.browserPlayable, false)
+    }
+  }
 })
 
 test('ambiguous online matches never assign guessed production credits or genres', async (t) => {
@@ -343,7 +366,7 @@ test('album introductions follow matched release-group links, retain attribution
   assert.equal(store.enrichPromise, null, 'empty enrichment queues do not leave a stale in-flight promise')
 })
 
-test('albums stop at the deepest audio folder while the first level stays the genre column', async (t) => {
+test('folder layout splits root and column singles and keeps deeper direct tracks together', async (t) => {
   const { root, store } = await fixture(t, {
     albumLayout: 'deep',
     metadataParser: async (file) => ({
@@ -357,8 +380,11 @@ test('albums stop at the deepest audio folder while the first level stays the ge
     await fs.mkdir(folder, { recursive: true })
     for (const name of names) await fs.writeFile(path.join(folder, name), Buffer.from('fixture'))
   }
-  await writeTracks('', ['root.mp3'])
+  await writeTracks('', ['root.mp3', 'root2.mp3'])
   await writeTracks('Album', ['x.mp3', 'y.mp3'])
+  await writeTracks('Album/Cover', ['cover.jpg'])
+  await writeTracks('Album/Lyrics', ['x.lrc'])
+  await writeTracks('Album/Deep', ['only.mp3'])
   await writeTracks('Genre/OnlyOne', ['only.mp3'])
   await writeTracks(path.join('Artist', 'Level2'), ['a.mp3', 'b.mp3'])
   await writeTracks(path.join('Artist', 'Level2', 'Deep'), ['c.mp3', 'd.mp3'])
@@ -368,32 +394,186 @@ test('albums stop at the deepest audio folder while the first level stays the ge
   const albums = store.snapshot().albums
   const at = (...parts) => albums.filter((album) => path.resolve(album.folder) === path.resolve(root, ...parts))
   const rootTracks = at()
-  assert.equal(rootTracks.length, 1, 'a track in the root folder stays one single')
-  assert.equal(rootTracks[0].title, 'Tag Album')
-  assert.equal(rootTracks[0].rawGenres[0], path.basename(root), 'root tracks use the root folder as their genre')
+  assert.equal(rootTracks.length, 2)
+  assert.ok(rootTracks.every(a => a.tracks.length === 1 && a.title === 'Tag Album'))
+  assert.equal(rootTracks[0].rawGenres[0], path.basename(root))
+  assert.equal(store.snapshot().genres.find(g => g.id === rootTracks[0].genreId).name, path.basename(root))
+  assert.deepEqual(rootTracks.map(a => a.tracks[0].title), ['root', 'root2'])
   const level1 = at('Album')
-  assert.equal(level1.length, 2, 'a level-1 folder is split into one entry per track')
-  assert.ok(level1.every((album) => album.tracks.length === 1 && album.title === 'Tag Album'))
-  assert.equal(new Set(level1.map((album) => album.genreId)).size, 1, 'all tracks stay in the same folder column')
+  assert.equal(level1.length, 2)
+  assert.ok(level1.every(a => a.tracks.length === 1 && a.title === 'Tag Album' && !a.coverUrl))
+  assert.notEqual(level1[0].id, level1[1].id)
+  assert.deepEqual(level1.map(a => a.tracks[0].title), ['x', 'y'])
+  assert.equal(level1[0].genreId, at('Album', 'Deep')[0].genreId)
+  assert.equal(at('Album', 'Cover').length + at('Album', 'Lyrics').length, 0)
+  assert.notEqual(at('Album', 'Deep')[0].id, at('Artist', 'Level2', 'Deep')[0].id)
+  assert.equal(albums.length, 10)
+  const ids = albums.flatMap(album => album.tracks.map(track => track.id))
+  assert.equal(ids.length, 12)
+  assert.equal(new Set(ids).size, ids.length)
   const onlyOne = at('Genre', 'OnlyOne')
   assert.equal(onlyOne.length, 1, 'a leaf album with one track is still one album')
   assert.equal(onlyOne[0].tracks.length, 1)
   assert.equal(onlyOne[0].title, 'OnlyOne', 'a one-track album uses its folder name')
   const level2 = at('Artist', 'Level2')
-  assert.equal(level2.length, 2, 'a level-2 folder with subfolders keeps loose tracks as singles')
-  assert.ok(level2.every((album) => album.tracks.length === 1 && album.title === 'Tag Album'))
+  assert.equal(level2.length, 1)
+  assert.equal(level2[0].tracks.length, 2)
+  assert.equal(level2[0].title, 'Level2')
   const deep = at('Artist', 'Level2', 'Deep')
   assert.equal(deep.length, 1, 'a deepest folder below level 2 remains one album')
   assert.equal(deep[0].tracks.length, 2)
   assert.equal(deep[0].title, 'Deep', 'multi-track album uses its folder name')
   const mixed = at('Artist', 'Level2', 'Mixed')
-  assert.equal(mixed.length, 1, 'loose tracks beside subfolders stay singles')
+  assert.equal(mixed.length, 1)
   assert.equal(mixed[0].tracks.length, 1)
-  assert.equal(mixed[0].title, 'Tag Album')
+  assert.equal(mixed[0].title, 'Mixed')
   const further = at('Artist', 'Level2', 'Mixed', 'Further')
   assert.equal(further.length, 1)
   assert.equal(further[0].tracks.length, 1)
   assert.equal(further[0].title, 'Further', 'a one-track leaf uses its folder name')
+})
+
+test('folder names take priority over aliases, embedded genres and online categories in every view', async t => {
+  const { root, store } = await fixture(t, {
+    albumLayout: 'deep',
+    metadataParser: async file => ({ common: { album: path.basename(file), artist: path.basename(file), genre: ['Rock'] }, format: {} }),
+  })
+  store.config.grouping = 'track'
+  await fakeAlbum(root, '古典音乐', ['a.flac', 'b.flac'])
+  await fakeAlbum(root, '古典音乐/全集/CD1', ['1.flac'])
+  await fakeAlbum(root, '古典音乐/全集/CD2', ['2.flac'])
+  await fakeAlbum(root, '古典/精选', ['3.flac'])
+  await store.scan()
+  const album = store.index.albums.find(a => a.title === 'a.flac')
+  album._onlineGenres = ['Jazz']
+  store.onChange()
+  const { albums, genres } = store.snapshot()
+  const column = genres.find(g => g.name === '古典音乐')
+  assert.equal(store.state().counts.genres, 2)
+  assert.equal(store.lyricContext(album.tracks[0].id).album.title, 'a.flac')
+  assert.equal(column.albumCount, 4)
+  assert.equal(genres.find(g => g.name === '古典').albumCount, 1)
+  assert.deepEqual(albums.filter(a => a.genreId === column.id).map(a => a.title).sort(), ['CD1', 'CD2', 'a.flac', 'b.flac'])
+  assert.equal(store.columnTracks(column.id).total, 4)
+  assert.equal(store.albumDetail(album.id).genreId, column.id)
+  assert.equal(store.summarySnapshot().albums.find(a => a.id === album.id).genreId, column.id)
+  await store.updateRules({ ...store.rules, albumOverrides: { [album.id]: 'jazz' } })
+  await store.scan()
+  assert.equal(store.albumDetail(album.id).genreId, 'jazz')
+  assert.equal(store.columnTracks(column.id).total, 3)
+  assert.equal(store.state().counts.genres, 3)
+})
+
+test('old folder cards split at startup without reading music, changing track IDs or leaking shared art', async t => {
+  let reads = 0
+  const metadataParser = async file => {
+    reads++
+    return { common: { title: path.basename(file), album: 'Tag', artist: 'Artist' }, format: {} }
+  }
+  const { root, store } = await fixture(t, { albumLayout: 'deep', metadataParser })
+  await fs.writeFile(path.join(root, 'root.mp3'), 'fixture')
+  await fakeAlbum(root, 'Folder', ['a.mp3', 'b.mp3'])
+  await store.scan()
+  const previous = store.snapshot()
+  const index = structuredClone(store.index)
+  const groups = new Map()
+  for (const card of index.albums) {
+    const folder = card.folder
+    const id = 'album-' + createHash('sha256').update(folder).digest('hex').slice(0, 24)
+    if (!groups.has(folder)) groups.set(folder, { ...card, id, title: path.basename(folder), _single: undefined,
+      description: 'Old folder', descriptionSource: { url: 'https://example.invalid' },
+      _cover: { path: path.join(folder, 'cover.jpg'), embedded: false }, tracks: [] })
+    groups.get(folder).tracks.push({ ...card.tracks[0], albumId: id })
+  }
+  index.albums = [...groups.values()]
+  const old = JSON.stringify(index)
+  await fs.writeFile(path.join(store.dataDir, 'library-index.json'), old)
+  const open = () => new MusicLibraryStore({ dataDir: store.dataDir, metadataParser }).init()
+  const migrated = await open()
+  const identity = albums => albums.map(a => [a.id, a.title, a.tracks.map(t => t.id)])
+  assert.deepEqual(identity(migrated.snapshot().albums), identity(previous.albums))
+  assert.equal(migrated.snapshot().albums.length, 3)
+  assert.ok(migrated.snapshot().albums.every(a => a.title === 'Tag' && !a.coverUrl))
+  assert.ok(migrated.snapshot().albums.filter(a => a.folder !== root).every(a => !a.description))
+  assert.equal(await fs.readFile(path.join(store.dataDir, 'library-index.before-single-cards.json'), 'utf8'), old)
+  assert.equal(reads, 3)
+  await migrated.scan()
+  assert.equal(reads, 3)
+  const reopened = await open()
+  assert.deepEqual(identity(reopened.snapshot().albums), identity(previous.albums))
+  assert.equal(reopened.trackIndexPage().total, 3)
+  for (const album of reopened.index.albums) assert.ok(album.tracks.every(t => t.albumId === album.id))
+})
+
+test('single titles and artwork use only their own tags and matching basename', async t => {
+  const { root, store } = await fixture(t, {
+    albumLayout: 'deep',
+    metadataParser: async (file, options) => {
+      const stem = path.parse(file).name
+      return { common: {
+        artist: 'Artist', title: stem === 'c' ? '' : 'Title ' + stem,
+        album: stem === 'a' ? 'Album A' : ' ',
+        picture: stem === 'a' && !options.skipCovers ? [{ format: 'image/png', data: Buffer.from('A') }] : [],
+      }, format: {} }
+    },
+  })
+  const folder = await fakeAlbum(root, 'music', ['a.flac', 'b.flac', 'c.flac'])
+  await fs.writeFile(path.join(root, 'a.flac'), 'fixture')
+  for (const file of ['a.jpg', 'B.webp', 'cover.png', 'other.jpg']) await fs.writeFile(path.join(folder, file), 'fixture')
+  await store.scan()
+  const singles = store.snapshot().albums
+  assert.equal(singles.length, 4)
+  const [a, b, c] = singles.filter(item => item.folder === folder)
+  assert.notEqual(a.genreId, singles.find(item => item.folder === root).genreId)
+  assert.deepEqual([a.title, b.title, c.title], ['Album A', 'Title b', 'c'])
+  assert.equal(store.artworkFile(a.id).embedded, true)
+  assert.equal(store.artworkFile(b.id).path, path.join(folder, 'B.webp'))
+  assert.equal(store.artworkFile(c.id), null)
+  assert.equal(store.artworkFile(singles.find(item => item.folder === root).id).embedded, true)
+  await store.scan()
+  assert.deepEqual(store.snapshot().albums, singles)
+})
+
+test('album cover order respects explicit files, later embedded images, artwork folders and safe fallbacks', async t => {
+  const probes = []
+  const { root, store } = await fixture(t, {
+    albumLayout: 'deep',
+    metadataParser: async (file, options) => {
+      if (!options.skipCovers) probes.push(path.basename(file))
+      const picture = !options.skipCovers && file.endsWith('02.flac')
+        ? [{ format: 'image/png', type: 'Cover (front)', data: Buffer.from('second') }] : []
+      return { common: { title: path.basename(file), picture }, format: {} }
+    },
+  })
+  const folder = await fakeAlbum(root, 'Genre/Album', ['01.flac', '02.flac', '03.flac'])
+  const art = await fakeAlbum(root, 'Genre/Album/Artwork', ['front.JPG'])
+  for (const file of ['Folder.jpg', 'COVER.PNG', 'other.webp', 'back.jpg', '歌词.jpg', 'CD1.png', 'Disc.jpg']) {
+    await fs.writeFile(path.join(folder, file), 'fixture')
+  }
+  const scan = async () => {
+    await store.scan()
+    assert.equal(store.snapshot().albums.length, 1)
+    return store.artworkFile(store.snapshot().albums[0].id)
+  }
+  assert.equal((await scan()).path, path.join(folder, 'COVER.PNG'))
+  await fs.unlink(path.join(folder, 'COVER.PNG'))
+  assert.equal((await scan()).path, path.join(folder, 'Folder.jpg'))
+  assert.deepEqual(probes, [])
+  await fs.unlink(path.join(folder, 'Folder.jpg'))
+  assert.equal((await scan()).embedded, true)
+  assert.deepEqual(probes, ['01.flac', '02.flac'])
+  assert.equal((await scan()).embedded, true)
+  assert.equal(probes.length, 2)
+  await fs.unlink(path.join(folder, '02.flac'))
+  const external = await scan()
+  assert.equal(external.path, path.join(art, 'front.JPG'))
+  await fs.writeFile(external.path, 'different image')
+  assert.notEqual((await scan()).version, external.version)
+  await fs.unlink(external.path)
+  assert.equal((await scan()).path, path.join(folder, 'other.webp'))
+  await fs.unlink(path.join(folder, 'other.webp'))
+  assert.equal(await scan(), null)
+  assert.deepEqual(probes, ['01.flac', '02.flac', '03.flac'])
 })
 
 test('last scan diagnostics are saved and visible after reopening the library', async (t) => {
@@ -428,4 +608,40 @@ test('Range validation rejects malformed and multipart requests and clips an exc
   assert.equal(parseRange('bytes=7-2', 10), false)
   assert.equal(parseRange('bytes=0-', 0), false)
   assert.deepEqual(parseRange('bytes=7-99', 10), { start: 7, end: 9 })
+})
+
+test('indexed pages, delta scans and root removal agree with full snapshots', async (t) => {
+  const { store, root } = await fixture(t, {
+    albumLayout: 'deep',
+    metadataParser: async file => ({ common: { title: path.basename(file) }, format: {} }),
+  })
+  const first = await fakeAlbum(root, 'Genre/First', ['a.mp3', 'b.mp3'])
+  await fakeAlbum(root, 'Genre/Second', ['c.mp3'])
+  await store.scan({ stateOnly: true })
+  const summary = store.summarySnapshot()
+  assert.equal(store.snapshotCache, null)
+  assert.deepEqual(summary.albums.map(album => album.tracks), [[], []])
+  const before = store.snapshot()
+  const tracks = before.albums.flatMap(album => album.tracks)
+  const ids = tracks.map(track => track.id)
+  assert.deepEqual(store.trackIndexPage(1, 2).tracks.map(track => track.id), ids.slice(1))
+  assert.deepEqual(store.trackIndexPage(3, 2).tracks, [])
+  assert.deepEqual(store.columnTracks(before.albums[0].genreId, 1, 1).tracks.map(track => track.id), [ids[1]])
+  assert.equal(store.lyricContext(ids[0]).track.title, tracks[0].title)
+  assert.equal(store.trackFile(ids[0]).allowedRoot, root)
+
+  await fs.unlink(path.join(first, 'a.mp3'))
+  await fs.writeFile(path.join(first, 'new.mp3'), 'fixture')
+  await store.scan({ stateOnly: true })
+  const delta = store.snapshot(false, before.sessionId + '/' + before.revision)
+  assert.equal(delta.albums.length, 1)
+  const byId = new Map([...before.albums, ...delta.albums].map(album => [album.id, album]))
+  assert.deepEqual(delta.albumOrder.map(id => byId.get(id)), store.snapshot().albums)
+  assert.equal(store.snapshot(false, 'unrelated/0').albumOrder, undefined)
+  assert.equal(store.trackFile(ids[0]), null)
+  await store.updateConfig({ roots: [] })
+  assert.equal(store.state().counts.tracks, 0)
+  assert.equal(store.trackFile(ids[2]), null)
+  assert.equal(store.albumDetail(before.albums[1].id), null)
+  assert.equal(store.snapshot().albums.length, 0)
 })

@@ -187,7 +187,11 @@ export class MusicPlayer {
   }
 
   get state(): MusicPlayerState {
-    return { ...this.value, transport: this.transport, queue: [...this.value.queue] };
+    // Queue edits always replace the array. Keep the shared read-only view
+    // stable across progress ticks, including animation-frame lyric reads.
+    const queue = this.value.queue;
+    if (!Object.isFrozen(queue)) Object.freeze(queue);
+    return { ...this.value, transport: this.transport };
   }
 
   subscribe(listener: Listener): () => void {
@@ -593,10 +597,10 @@ export class MusicPlayer {
     this.emit();
   }
 
-  /** 进入单曲循环时清掉已经预载好的下一首。 */
+  /** 队列末尾或单曲循环时，取消正在解码或已排定的下一首。 */
   private cancelPreparedSuccessor(): void {
     if (this.value.backend === "browser") {
-      void this.gapless?.prepareNext(undefined).catch(() => {});
+      this.gapless?.cancelNext();
     } else {
       this.cancelNativeNext(false);
       this.nativePreparedId = undefined;
@@ -1085,7 +1089,10 @@ export class MusicPlayer {
     // 单曲循环时不能预载下一首，否则无缝切换会直接跳到下一首，看起来像单曲循环失效
     const successor = this.stepIndex(1, true);
     const next = successor === null ? undefined : this.value.queue[successor];
-    if (!next || next.id === this.value.currentTrack?.id) return;
+    if (!next || next.id === this.value.currentTrack?.id) {
+      this.cancelPreparedSuccessor();
+      return;
+    }
     const operation = this.operation;
     if (this.value.backend === "browser") {
       void this.gapless?.prepareNext(next).catch(error => {

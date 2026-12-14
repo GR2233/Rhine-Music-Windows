@@ -96,9 +96,7 @@ export class LyricStage {
   private audioContext?: AudioContext;
   private buffer?: Uint8Array<ArrayBuffer>;
   private boundAudio?: HTMLAudioElement;
-  private fetchToken = 0;
-  private upgradeTimer = 0;
-  private readonly upgraded = new Set<string>();
+  private lyricRequest?: AbortController;
   private lastBeat = -1;
   private prepared = new Map<number, DocumentFragment>();
   private mode: LyricMode = "fade";
@@ -265,7 +263,6 @@ export class LyricStage {
         this.sourceOverride = picked;
         this.displaySourceId = picked;
         updateLyricsPreferences({ stageSource: picked });
-        this.upgraded.clear();
         this.setSourceStatus("searching");
         this.setSettingsOpen(false);
         if (this.trackId) void this.loadLyrics(this.trackId);
@@ -356,6 +353,7 @@ export class LyricStage {
 
   close(): void {
     if (!this.open_) return;
+    this.lyricRequest?.abort();
     window.clearTimeout(this.dockTimer);
     this.toggleQueue(false);
     this.open_ = false;
@@ -366,6 +364,7 @@ export class LyricStage {
   }
 
   dispose(): void {
+    this.lyricRequest?.abort();
     this.stop();
     this.root.remove();
   }
@@ -402,35 +401,9 @@ export class LyricStage {
     this.frame = 0;
   }
 
-  private async loadLyrics(trackId: string, background = false): Promise<void> {
-    const token = ++this.fetchToken;
-    if (background) {
-      // 后台升级：不碰当前画面，失败了就当没发生
-      try {
-        const query = this.sourceQuery();
-        const response = await fetch(`/api/lyrics/${encodeURIComponent(trackId)}${query}`, { cache: "no-store" });
-        const result = (await response.json()) as MusicLyricsResult;
-        if (token !== this.fetchToken) return;
-        const lines = (result.lines ?? []).filter((line) => (line.text ?? "").trim());
-        const words = lines.filter((line) => line.words?.length).length;
-        if (result.status !== "synced" || !lines.length) return;
-        // 只有确实更好才替换：有逐字时间，或者行数更多
-        if (!words && this.lines.length >= lines.length) return;
-        rememberLyrics(result);
-        this.status = result.status;
-        // 换了一版歌词：旧的逐行节点缓存必须清掉，否则会继续画上一首/上一版的字
-        this.prepared.clear();
-        if (this.currentLine) this.currentLine.replaceChildren();
-        this.lines = lines;
-        this.activeIndex = -2;
-        this.applyResultSource(result);
-        if (this.mode === "scroll") {
-          this.buildScrollList();
-          this.syncScroll(Math.max(0, this.indexAt(this.clock())), false);
-        }
-      } catch { /* 保留现有歌词 */ }
-      return;
-    }
+  private async loadLyrics(trackId: string): Promise<void> {
+    this.lyricRequest?.abort();
+    this.lyricRequest = undefined;
     // 换歌必须清缓存：里面是上一首的字符节点
     this.prepared.clear();
     if (this.scrollList) {
@@ -459,17 +432,21 @@ export class LyricStage {
     this.currentLine.innerHTML = `<p class="ls-notice">正在读取歌词…</p>`;
     this.prevLine.textContent = "";
     this.nextLine.textContent = "";
+    const controller = new AbortController();
+    this.lyricRequest = controller;
+    const { signal } = controller;
     try {
       const sourceQuery = this.sourceQuery();
-      const response = await fetch(`/api/lyrics/${encodeURIComponent(trackId)}${sourceQuery}`, { cache: "no-store" });
+      const response = await fetch(`/api/lyrics/${encodeURIComponent(trackId)}${sourceQuery}`, { cache: "no-store", signal });
       let result = (await response.json()) as MusicLyricsResult;
-      if (token !== this.fetchToken) return;
+      if (signal.aborted) return;
       // 选了本地但本地没有歌词：按「带翻译的在线渠道」顺序再查一次
       if (this.preferredSource() === "local" && !(result.lines ?? []).some((line) => (line.text ?? "").trim())) {
         const chain = encodeURIComponent("netease,qqmusic,amll-ttml,lrclib");
-        const retry = await fetch(`/api/lyrics/${encodeURIComponent(trackId)}?source=online&providers=${chain}`, { cache: "no-store" });
-        if (token !== this.fetchToken) return;
+        const retry = await fetch(`/api/lyrics/${encodeURIComponent(trackId)}?source=online&providers=${chain}`, { cache: "no-store", signal });
+        if (signal.aborted) return;
         if (retry.ok) result = (await retry.json()) as MusicLyricsResult;
+        if (signal.aborted) return;
       }
       this.status = result.status;
       const raw = (result.lines ?? []).filter((line) => (line.text ?? "").trim()).length;
@@ -488,9 +465,10 @@ export class LyricStage {
       // 当前来源没有翻译时，向带翻译的渠道补一次，按时间就近合并。
       if (this.preferences.showTranslation && !lines.some((line) => line.translation)) {
         try {
-          const extra = await fetch(`/api/lyrics/${encodeURIComponent(trackId)}?source=online&providers=netease,amll-ttml,qqmusic,lrclib`, { cache: "no-store" });
-          if (token === this.fetchToken && extra.ok) {
+          const extra = await fetch(`/api/lyrics/${encodeURIComponent(trackId)}?source=online&providers=netease,amll-ttml,qqmusic,lrclib`, { cache: "no-store", signal });
+          if (!signal.aborted && extra.ok) {
             const alt = (await extra.json()) as MusicLyricsResult;
+            if (signal.aborted) return;
             const translated = (alt.lines ?? []).filter((line) => line.time !== null && line.text && line.translation);
             for (const line of lines) {
               if (line.time === null) continue;
@@ -505,23 +483,18 @@ export class LyricStage {
           }
         } catch { /* 翻译补全失败不影响正文 */ }
       }
+      if (signal.aborted) return;
       // 前奏很长时先把第一句显示出来，避免一直停在“正在读取歌词”。
       if (this.mode !== "scroll" && this.indexAt(this.clock()) < 0) this.paintLine(0);
       this.applyResultSource(result);
-      // 本地歌词没有逐字时间：服务端正在后台升级在线版本，几秒后回来再看一眼
-      if (result.status === 'synced' && !lines.some((line) => line.words) && !this.upgraded.has(trackId)) {
-        window.clearTimeout(this.upgradeTimer);
-        this.upgradeTimer = window.setTimeout(() => {
-          this.upgraded.add(trackId);
-          void this.loadLyrics(trackId, true);
-        }, 4000);
-      }
       if (this.mode === "scroll") {
         this.buildScrollList();
         this.syncScroll(Math.max(0, this.indexAt(this.clock())), false);
       }
     } catch {
-      if (token === this.fetchToken) this.notice("歌词读取失败");
+      if (!signal.aborted) this.notice("歌词读取失败");
+    } finally {
+      if (this.lyricRequest === controller) this.lyricRequest = undefined;
     }
   }
 

@@ -1,7 +1,9 @@
+import { LibraryIndex } from './library-index.mjs'
 import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { parseFile } from 'music-metadata'
+import { needsDffRepair, readMetadata } from './metadata-parser.mjs'
 import { Worker } from 'node:worker_threads'
 import { AlbumIntroductionProvider } from './album-introductions.mjs'
 import { QQCreditsProvider } from './qq-credits.mjs'
@@ -15,6 +17,7 @@ const MBID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const unique = (items) => [...new Set(items.filter(Boolean))]
 const hash = (value) => createHash('sha256').update(value).digest('hex').slice(0, 24)
 const text = (value) => typeof value === 'string' ? value.trim() : ''
+const titleCollator = new Intl.Collator('zh-CN', { numeric: true })
 const normalized = (value) => text(value).normalize('NFKC').toLocaleLowerCase().replace(/[\s\p{P}\p{S}]/gu, '')
 const exists = async (file) => { try { await fs.access(file); return true } catch { return false } }
 const timestamp = () => new Date().toISOString()
@@ -93,16 +96,45 @@ export function validateRules(value) {
   return { version: 1, genres, albumOverrides }
 }
 
+// Rules are replaced as a unit. Preserve the first matching alias when
+// multiple labels have the same normalized spelling.
+const genreLookups = new WeakMap()
+
 export function resolveGenre(album, rules) {
-  const override = Object.hasOwn(rules.albumOverrides, album.id) ? rules.albumOverrides[album.id] : undefined
-  if (override && rules.genres.some((genre) => genre.id === override)) return override
-  const inputs = unique([...(album._onlineGenres ?? []), ...(album._localGenres ?? album.rawGenres ?? [])])
-  for (const input of inputs) {
-    const target = normalized(input)
-    const match = rules.genres.find((genre) => [genre.name, genre.id, ...(genre.aliases ?? [])].some((alias) => normalized(alias) === target))
-    if (match) return match.id
+  let lookup = genreLookups.get(rules)
+  if (!lookup) {
+    const aliases = new Map()
+    const names = new Map()
+    const ids = new Set()
+    for (const genre of rules.genres) {
+      ids.add(genre.id)
+      if (!names.has(genre.name)) names.set(genre.name, genre.id)
+      for (const label of [genre.name, genre.id, ...(genre.aliases ?? [])]) {
+        const key = normalized(label)
+        if (!aliases.has(key)) aliases.set(key, genre.id)
+      }
+    }
+    lookup = { aliases, ids, names }
+    genreLookups.set(rules, lookup)
   }
-  return inputs.length ? `source-${hash(normalized(inputs[0]))}` : 'unclassified'
+  const override = Object.hasOwn(rules.albumOverrides, album.id) ? rules.albumOverrides[album.id] : undefined
+  if (override && lookup.ids.has(override)) return override
+  const previous = album._previousAlbumId && rules.albumOverrides[album._previousAlbumId]
+  if (previous && lookup.ids.has(previous)) return previous
+  // 目录名是用户定义的列名。即使与内置别名相同，也不按标签或在线结果归并。
+  if (album._folderCategory && album.folder === album._root) return 'source-root-' + hash(album._root)
+  if (album._folderCategory) return lookup.names.get(album._folderCategory) ?? 'source-' + hash(album._folderCategory)
+  let first
+  for (const labels of [album._onlineGenres, album._localGenres ?? album.rawGenres]) {
+    for (const label of labels ?? []) {
+      if (!label) continue
+      const key = normalized(label)
+      first ??= key
+      const id = lookup.aliases.get(key)
+      if (id) return id
+    }
+  }
+  return first === undefined ? 'unclassified' : 'source-' + hash(first)
 }
 
 export function safeRootList(roots) {
@@ -119,13 +151,20 @@ export function imageMime(file) {
   return ({ '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' })[path.extname(file).toLowerCase()] ?? 'application/octet-stream'
 }
 
-/**
- * Deep layout: the first folder under the root is the genre column; every
- * leaf folder below it is an album, even when it contains only one track.
- * Loose tracks beside subfolders stay per-track singles. Legacy layout keeps
- * the old "one nested folder = one album" behavior for fixture tests and old
- * indexes. Source files stay read-only either way.
- */
+const singleFolder = (root, folder) => folder === root || path.dirname(folder) === root
+const imageStem = file => path.parse(file).name.normalize('NFC').toLowerCase()
+const artworkDirs = ['cover', 'covers', 'artwork', 'artworks', 'scans', '封面']
+const coverNames = ['cover', 'folder', 'front', '封面', '正面']
+function coverRank(file) {
+  const stem = imageStem(file)
+  const exact = coverNames.indexOf(stem)
+  if (exact >= 0) return exact
+  if (/(?:^|[\s_.()[\]-])(?:back|rear|reverse|lyrics?|booklet|disc|disk|cd|label|tray|inlay|spine|inside|tracklist|backcover|coverback)\s*\d*(?:$|[\s_.()[\]-])|封底|背面|歌词|歌詞|碟面|盘面|盤面|曲目表|内页|內頁/i.test(stem)) return Infinity
+  if (/(?:^|[\s_.()[\]-])(?:front|cover)(?:$|[\s_.()[\]-])|正面|封面/i.test(stem)) return coverNames.length
+  return 99
+}
+
+// 每个目录只枚举一次。只向直接上级报告封面子目录里的明确封面。
 export async function walkAlbums(root, excluded = new Set(), signal = undefined, onProgress = undefined, layout = 'deep') {
   const skipped = []
   const unreadable = []
@@ -146,17 +185,23 @@ export async function walkAlbums(root, excluded = new Set(), signal = undefined,
   const walkConcurrency = Math.max(1, Math.min(32, Number(process.env.RHINE_WALK_CONCURRENCY || 8)))
   let walkActive = 0
   const walkWaiters = []
+  let waiterIndex = 0
   const acquireWalk = () => new Promise((resolve) => {
     if (walkActive < walkConcurrency) { walkActive += 1; resolve() }
     else walkWaiters.push(resolve)
   })
   const releaseWalk = () => {
     walkActive -= 1
-    const next = walkWaiters.shift()
-    if (next) { walkActive += 1; next() }
+    if (waiterIndex < walkWaiters.length) {
+      const next = walkWaiters[waiterIndex]
+      walkWaiters[waiterIndex++] = undefined
+      walkActive += 1
+      next()
+    }
   }
 
-  const visit = async (folder, depth = 0) => {
+  const artwork = new Map()
+  const visit = async (folder) => {
     abortIfNeeded(signal)
     await acquireWalk()
     let entries
@@ -177,16 +222,23 @@ export async function walkAlbums(root, excluded = new Set(), signal = undefined,
     abortIfNeeded(signal)
     visited += 1
     onProgress?.(visited)
-    entries.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }))
+    entries.sort((a, b) => titleCollator.compare(a.name, b.name))
     const files = entries.filter((entry) => entry.isFile())
     const tracks = files.filter((entry) => AUDIO_EXTENSIONS.has(path.extname(entry.name).toLowerCase())).map((entry) => path.join(folder, entry.name))
-    const images = tracks.length ? files.filter((entry) => /\.(png|jpe?g|webp)$/i.test(entry.name)) : []
-    if (images.length) {
-      const preferred = ['cover', 'folder', 'front']
-      images.sort((a, b) => {
-        const rank = (entry) => { const value = preferred.indexOf(path.parse(entry.name).name.toLowerCase()); return value < 0 ? 99 : value }
-        return rank(a) - rank(b) || a.name.localeCompare(b.name)
-      })
+    const singles = folder === root || (layout === 'deep' && singleFolder(root, folder))
+    const artDir = artworkDirs.includes(path.basename(folder).normalize('NFC').toLowerCase())
+    const images = tracks.length || artDir ? files.filter(entry => /\.(png|jpe?g|webp)$/i.test(entry.name)) : []
+    let preferred, other
+    if (!singles || artDir) {
+      let best = 99
+      for (const image of images) {
+        const rank = coverRank(image.name)
+        if (rank < best) {
+          preferred = path.join(folder, image.name)
+          best = rank
+        } else if (rank === 99 && !other) other = path.join(folder, image.name)
+      }
+      if (artDir && !tracks.length && preferred) artwork.set(folder, preferred)
     }
     if (!tracks.length && files.length) {
       // 有文件但一首都没认出来：多半是扩展名不在白名单里
@@ -216,34 +268,30 @@ export async function walkAlbums(root, excluded = new Set(), signal = undefined,
       children.push(target)
     }
     abortIfNeeded(signal)
-    const nested = await Promise.all(children.map((target) => visit(target, depth + 1)))
+    const nested = await Promise.all(children.map((target) => visit(target)))
     abortIfNeeded(signal)
     const local = []
     if (tracks.length) {
-      const single = (file) => {
-        const name = path.parse(file).name.normalize('NFC').toLocaleLowerCase()
-        const image = images.find((entry) => path.parse(entry.name).name.normalize('NFC').toLocaleLowerCase() === name)
-        return { folder, tracks: [file], singleFile: file, cover: image ? path.join(folder, image.name) : undefined }
-      }
-      if (layout === 'legacy') {
-        if (folder === root) {
-          for (const file of tracks) local.push(single(file))
-        } else {
-          local.push({ folder, tracks, cover: images[0] ? path.join(folder, images[0].name) : undefined })
+      if (singles) {
+        // 仅匹配音频文件本名，不能让一张公共图片覆盖整列单曲。
+        const byName = new Map()
+        for (const image of images) {
+          const stem = imageStem(image.name)
+          if (!byName.has(stem)) byName.set(stem, path.join(folder, image.name))
+        }
+        for (const file of tracks) {
+          local.push({ folder, tracks: [file], singleFile: file, fallbackCover: byName.get(imageStem(file)) })
         }
       } else {
-        // 一级目录是流派列，只负责归类；从二级开始，真正的最末级文件夹
-        // 就是专辑，里面只有一首歌也算一张专辑。若某个目录既有散歌又有
-        // 子目录，散歌逐首显示，子目录继续按各自的最末级成张。
-        const split = depth <= 1 || nested.length > 0
-        if (split) {
-          for (const file of tracks) local.push(single(file))
-        } else {
-          local.push({ folder, tracks, cover: images[0] ? path.join(folder, images[0].name) : undefined })
-        }
+        const artFolder = children.filter(child => artwork.has(child)).sort((a, b) =>
+          artworkDirs.indexOf(path.basename(a).toLowerCase()) - artworkDirs.indexOf(path.basename(b).toLowerCase()))[0]
+        local.push({ folder, tracks, cover: preferred, fallbackCover: artwork.get(artFolder) ?? other })
       }
     }
-    return local.concat(...nested)
+    for (const branch of nested) {
+      for (const entry of branch) local.push(entry)
+    }
+    return local
   }
   const folders = await visit(root)
   abortIfNeeded(signal)
@@ -313,23 +361,102 @@ function splitMixedAlbum(album) {
 const firstString = (value) => Array.isArray(value) ? text(value[0]) : text(value)
 const numberOrUndefined = (value) => Number.isFinite(value) && value > 0 ? value : undefined
 
+const folderName = folder => path.basename(folder) || path.parse(folder).root || '根目录'
+const trackOrder = (a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+  (a.trackNumber ?? 9999) - (b.trackNumber ?? 9999) || titleCollator.compare(a.title, b.title)
+
 /** First path segment under the music root, used as the shelf category. */
 function categoryOf(root, folder) {
   const relative = path.relative(root, folder)
-  if (!relative) return path.basename(root) || '根目录单曲'
-  return relative.split(path.sep)[0] || '根目录单曲'
+  if (!relative) return folderName(root)
+  return relative.split(path.sep)[0] || folderName(root)
+}
+
+function singleTitle(track) {
+  const album = track?._tagAlbum ?? track?._common?.album
+  return text(album) || text(track?.title) || path.parse(track._path).name
+}
+
+function setFolderIdentity(album) {
+  const category = categoryOf(album._root, album.folder)
+  const single = singleFolder(album._root, album.folder)
+  album.title = single ? singleTitle(album.tracks[0]) : folderName(album.folder)
+  album._folderCategory = category
+  album.rawGenres = album._localGenres = [category]
+  if (single) album._single = true
+}
+
+// 在内存中拆分旧版的浅层整目录卡片。只复用曲目自己的图片，缺失的图片由下次扫描补齐。
+function restoreFolderLayout(index, indexNeedsRecovery) {
+  const albums = []
+  const restored = new Map()
+  let changed = false
+  for (const album of index.albums) {
+    const tracks = album.tracks
+    if (!album._root || !album.folder || !tracks?.length) {
+      albums.push(album)
+      continue
+    }
+    if (album._single && !indexNeedsRecovery && tracks.length === 1) {
+      album.title = singleTitle(tracks[0])
+      albums.push(album)
+      continue
+    }
+    if (!singleFolder(album._root, album.folder)) {
+      setFolderIdentity(album)
+      albums.push(album)
+      continue
+    }
+    // 一次按曲目建立制作人员索引，避免大型合辑拆卡时反复扫描整份名单。
+    const credits = tracks.length > 1 ? new Map() : undefined
+    if (credits) {
+      for (const person of album.producers ?? []) {
+        if (!person.trackId) continue
+        if (!credits.has(person.trackId)) credits.set(person.trackId, [])
+        credits.get(person.trackId).push(person)
+      }
+    }
+    for (const track of tracks) {
+      const id = album._single && tracks.length === 1 ? album.id : albumEntryId({ singleFile: track._path })
+      let card = album
+      if (album.id !== id || tracks.length !== 1) {
+        changed = true
+        const one = tracks.length === 1
+        card = {
+          ...(one ? album : {}),
+          id, folder: album.folder, _root: album._root, offline: album.offline,
+          _previousAlbumId: one ? album.id : undefined,
+          artist: track.artist, year: track._common?.year, discCount: 1,
+          tracks: [{ ...track, albumId: id }],
+          _folderMtime: undefined, _filesSignature: undefined,
+          _cover: track._embeddedCover ?? undefined,
+          localNote: track._common?.comments?.join('\n') || undefined,
+          producers: one ? album.producers : credits.get(track.id) ?? [],
+          online: one ? album.online : { status: 'unqueried' },
+        }
+      }
+      setFolderIdentity(card)
+      // 中断日志里的新单曲比主索引里的旧合集更新。两者同时存在时只保留单曲。
+      const position = restored.get(id)
+      if (position === undefined) {
+        restored.set(id, albums.length)
+        albums.push(card)
+      } else if (card === album) albums[position] = card
+    }
+  }
+  index.albums = albums
+  return changed
 }
 
 /**
- * Build the shelf cards for one folder.
+ * Legacy grouping only. Build the shelf cards for one folder.
  *  - "folder": the folder is the category; inside it every artist becomes a card.
  *  - "album":  albums with two or more tracks become cards, the rest of the
  *              folder is collected per artist as a "singles" card.
  */
-function groupFolder(album, mode, category, layout = 'deep') {
+function groupLegacyFolder(album, mode, category) {
   const tracks = album.tracks ?? []
   if (!tracks.length) return []
-  const collator = new Intl.Collator('zh-CN', { numeric: true })
   const base = { ...album, rawGenres: [category], _localGenres: [category] }
   // `album._cover` is the folder's first embedded artwork. When one folder turns
   // into several cards, lending it to every card is exactly how unrelated albums
@@ -340,7 +467,7 @@ function groupFolder(album, mode, category, layout = 'deep') {
 
   const build = (card, cardCount) => {
     const group = card.tracks
-    group.sort((a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) || (a.trackNumber ?? 9999) - (b.trackNumber ?? 9999) || collator.compare(a.title, b.title))
+    group.sort(trackOrder)
     const own = group.find((track) => track._embeddedCover)?._embeddedCover
     return {
       ...base,
@@ -363,10 +490,7 @@ function groupFolder(album, mode, category, layout = 'deep') {
 
   const cards = []
 
-  if (layout === 'deep') {
-    // 深度目录规则已经决定了专辑边界和标题，不能再按标签或歌手二次拆并。
-    cards.push({ id: album.id, title: album.title, artist: album.artist, tracks })
-  } else if (mode === 'track') {
+  if (mode === 'track') {
     for (const track of tracks) {
       cards.push({
         id: `album-${hash(`${album.folder}\u0000track:${track.id}`)}`,
@@ -455,6 +579,7 @@ class MetadataPool {
     const entry = this.pending.get(message.id)
     if (!entry) return
     this.pending.delete(message.id)
+    if (!this.pending.size) for (const worker of this.workers) worker.unref()
     if (message.ok) entry.resolve(message.metadata)
     else entry.reject(new Error(message.error))
   }
@@ -466,6 +591,7 @@ class MetadataPool {
       entry.reject(new Error('解析线程退出'))
       this.pending.delete(id)
     }
+    for (const remaining of this.workers) remaining.unref()
     if (!this.workers.length) this.failed = true
   }
 
@@ -477,6 +603,7 @@ class MetadataPool {
       this.pending.set(id, { resolve, reject })
       try {
         worker.postMessage({ id, file, skipCovers: options?.skipCovers !== false })
+        worker.ref()
       } catch (error) {
         this.pending.delete(id)
         reject(error)
@@ -500,12 +627,15 @@ export class MusicLibraryStore {
     this.musicBrainzContact = musicBrainzContact
     this.environmentContact = musicBrainzContact
     // 修订号：任何一次曲库变更都 +1，页面据此判断要不要重新拉全量。
+    this.sessionId = randomUUID()
     this.revision = 0
     this.snapshotCache = null
     this.onChangeSource = onChange
     this.onChange = () => {
       this.revision += 1
+      this.scanDelta = null
       this.snapshotCache = null
+      this.summaryCache = null
       try { this.onChangeSource() } catch { /* 外部回调不影响曲库 */ }
     }
     this.config = { version: 1, roots: [], shelves: [], onlineEnabled: false, foobarBaseUrl: null, grouping: 'folder', scanWorkers: 2, excludedDirs: [], autoScanOnStart: false }
@@ -594,6 +724,13 @@ export class MusicLibraryStore {
     // 旧索引里的 WAV 标签可能是按 latin1 缓存的乱码；启动时在内存里修复，
     // 不重读 18 万个文件，下一次扫描落盘时自然写回正确文本。
     repairWavAlbums(this.index.albums)
+    if (this.albumLayout === 'deep' && restoreFolderLayout(this.index, !!this.interruptedScan)) {
+      // 只在旧目录卡片需要拆分时保留原始快照，首次启动无需访问音乐目录。
+      const original = path.join(this.dataDir, 'library-index.json')
+      const backup = path.join(this.dataDir, 'library-index.before-single-cards.json')
+      try { await fs.copyFile(original, backup, fs.constants.COPYFILE_EXCL) }
+      catch (error) { if (error.code !== 'EEXIST' && error.code !== 'ENOENT') throw error }
+    }
     this.rules = validateRules(await readJson(path.join(this.dataDir, 'genre-rules.json'), DEFAULT_RULES))
     // 应用内编辑的专辑信息（只覆盖展示，不改音频文件）
     this.albumMeta = await readJson(path.join(this.dataDir, 'album-meta.json'), {})
@@ -741,15 +878,29 @@ export class MusicLibraryStore {
   }
 
   async reloadRules() {
-    this.rules = validateRules(await readJson(path.join(this.dataDir, 'genre-rules.json'), DEFAULT_RULES))
+    const rules = validateRules(await readJson(path.join(this.dataDir, 'genre-rules.json'), DEFAULT_RULES))
+    if (JSON.stringify(rules) !== JSON.stringify(this.rules)) {
+      this.rules = rules
+      this.onChange()
+    }
   }
 
   /** Folder names become shelf categories; add any new one to the genre rules. */
   async ensureCategories(names) {
-    const missing = [...new Set(names)].filter((name) => name && !this.rules.genres.some((genre) => genre.name === name))
+    const known = new Set(this.rules.genres.map(genre => genre.name))
+    const missing = [...new Set(names)].filter(name => name && !known.has(name))
     if (!missing.length) return
     const next = { ...this.rules, genres: [...this.rules.genres] }
-    for (const name of missing) next.genres.push({ id: `cat-${hash(name).slice(0, 10)}`, name, aliases: [] })
+    // 超出规则文件容量时仍可按目录名生成临时列，避免写出下次启动无法读取的规则。
+    const ids = new Set(this.rules.genres.map(genre => genre.id))
+    for (const name of missing) {
+      if (next.genres.length >= 1000) break
+      const id = `cat-${hash(name).slice(0, 10)}`
+      if (ids.has(id)) continue
+      next.genres.push({ id, name, aliases: [] })
+      ids.add(id)
+    }
+    if (next.genres.length === this.rules.genres.length) return
     await writeJsonAtomic(path.join(this.dataDir, 'genre-rules.json'), next)
     this.rules = next
   }
@@ -827,9 +978,10 @@ export class MusicLibraryStore {
         }
       }
       await writeJsonAtomic(path.join(this.dataDir, 'config.json'), next)
+      const rootsChanged = value.roots !== undefined && JSON.stringify(next.roots) !== JSON.stringify(this.config.roots)
       this.config = next
       this.musicBrainzContact = next.musicBrainzContact || this.environmentContact
-      if (value.shelves !== undefined) this.onChange()
+      if (value.shelves !== undefined || rootsChanged) this.onChange()
       return next
     } finally { this.configUpdateCount -= 1 }
   }
@@ -847,13 +999,20 @@ export class MusicLibraryStore {
 
   /** 轻量状态：进度、任务状态、计数；不包含任何专辑数据。 */
   state() {
-    const albums = this.index.albums.filter((album) => this.config.roots.includes(album._root))
-    let tracks = 0
-    for (const album of albums) tracks += album.tracks?.length ?? 0
+    const catalog = this.catalog()
+    const { albums, total: tracks } = catalog
+    // 进度轮询只统计实际有卡片的列，规则或索引变化时才重新计算。
+    if (catalog.countedRules !== this.rules || catalog.countedRevision !== this.revision) {
+      const columns = new Set()
+      for (const album of albums) columns.add(resolveGenre(album, this.rules))
+      catalog.genreCount = columns.size
+      catalog.countedRules = this.rules
+      catalog.countedRevision = this.revision
+    }
     return {
-      revision: this.revision,
+      revision: this.revision, sessionId: this.sessionId,
       interruptedScan: this.interruptedScan ?? null,
-      counts: { albums: albums.length, tracks, genres: this.rules.genres.length },
+      counts: { albums: albums.length, tracks, genres: catalog.genreCount },
       scan: { ...this.scanStatus },
       polish: { ...(this.polishStatus ?? { running: false }) },
       metadata: { ...this.metadataStatus },
@@ -867,9 +1026,9 @@ export class MusicLibraryStore {
   }
 
   /** 单专辑的客户端视图（与快照里的一张专辑同形）。 */
-  albumView(album, genreId) {
+  albumView(album, genreId, summary = false) {
     const resolved = genreId ?? resolveGenre(album, this.rules)
-    const meta = this.albumMeta?.[album.id]
+    const meta = this.albumMeta?.[album.id] ?? (album._previousAlbumId && this.albumMeta?.[album._previousAlbumId])
     const patch = {}
     if (meta) {
       if (typeof meta.title === 'string' && meta.title.trim()) patch.title = meta.title.trim()
@@ -885,7 +1044,7 @@ export class MusicLibraryStore {
       folder: album.folder, root: album._root,
       coverUrl: album._cover ? `/api/artwork/${album.id}?v=${album._cover.version}` : undefined,
       trackCount: album.tracks?.length ?? 0,
-      tracks: (album.tracks ?? []).map((track) => ({
+      tracks: summary ? [] : (album.tracks ?? []).map((track) => ({
         id: track.id, title: track.title, artist: track.artist,
         trackNumber: track.trackNumber, discNumber: track.discNumber,
         duration: track.duration, format: track.format,
@@ -903,38 +1062,22 @@ export class MusicLibraryStore {
 
   /** 与快照同结构，但专辑只带 trackCount，不含曲目数组。 */
   summarySnapshot() {
-    const value = this.snapshot()
-    return {
-      ...value,
-      albums: value.albums.map(({ tracks, ...rest }) => ({ ...rest, tracks: [], trackCount: rest.trackCount ?? (tracks?.length ?? 0) })),
-    }
+    return this.snapshot(true)
   }
 
   /** 全库曲目的轻量分页（搜索、抽屉、整列播放用），只带展示与播放必需字段。 */
   trackIndexPage(offset = 0, limit = 20000) {
-    const tracks = []
-    for (const album of this.index.albums) {
-      if (!this.config.roots.includes(album._root)) continue
-      for (const track of album.tracks ?? []) {
-        tracks.push({
-          id: track.id, albumId: album.id, title: track.title, artist: track.artist,
-          trackNumber: track.trackNumber, discNumber: track.discNumber,
-          duration: track.duration, format: track.format,
-          browserPlayable: track.browserPlayable, audioUrl: track.audioUrl,
-          localDecodable: true,
-        })
-      }
-    }
-    const start = Math.max(0, Number(offset) || 0)
-    const take = Math.max(1, Math.min(50000, Number(limit) || 20000))
-    return { total: tracks.length, offset: start, tracks: tracks.slice(start, start + take) }
+    return this.catalog().page(offset, limit, 50000, (track, album) => ({
+      id: track.id, albumId: album.id, title: track.title, artist: track.artist,
+      trackNumber: track.trackNumber, discNumber: track.discNumber,
+      duration: track.duration, format: track.format,
+      browserPlayable: track.browserPlayable, audioUrl: track.audioUrl, localDecodable: true,
+    }))
   }
 
   albumDetail(albumId) {
-    const album = this.index.albums.find((entry) => entry.id === albumId)
-    if (!album) return null
-    if (!this.config.roots.includes(album._root)) return null
-    return this.albumView(album)
+    const album = this.catalog().byAlbum.get(albumId)
+    return album ? this.albumView(album) : null
   }
 
   /** 全库曲目搜索（服务端做，最多返回 limit 条）。 */
@@ -957,62 +1100,80 @@ export class MusicLibraryStore {
 
   /** 某一列（流派）的曲目分页，用于按列懒加载。 */
   columnTracks(genreId, offset = 0, limit = 500) {
-    const columns = new Map()
-    for (const album of this.index.albums) {
-      if (!this.config.roots.includes(album._root)) continue
-      const resolved = resolveGenre(album, this.rules)
-      if (!columns.has(resolved)) columns.set(resolved, [])
-      columns.get(resolved).push(album)
-    }
-    const albums = columns.get(genreId) ?? []
-    const tracks = []
-    for (const album of albums) {
-      for (const track of album.tracks ?? []) {
-        tracks.push({ id: track.id, albumId: album.id, title: track.title, artist: track.artist, album: album.title, duration: track.duration, format: track.format })
-      }
-    }
-    const start = Math.max(0, Number(offset) || 0)
-    const take = Math.max(1, Math.min(5000, Number(limit) || 500))
-    return { total: tracks.length, offset: start, tracks: tracks.slice(start, start + take) }
+    const column = this.catalog().column(genreId, this.rules, this.revision, resolveGenre)
+    return column.page(offset, limit, 5000, (track, album) => ({
+      id: track.id, albumId: album.id, title: track.title, artist: track.artist,
+      album: album.title, duration: track.duration, format: track.format,
+    }))
   }
 
-  snapshot() {
-    if (this.snapshotCache && this.snapshotCache.revision === this.revision) return this.snapshotCache.value
-    const counts = new Map()
-    const generated = new Map()
-    const albums = this.index.albums.filter((album) => this.config.roots.includes(album._root)).map((album) => {
-      const genreId = resolveGenre(album, this.rules)
-      counts.set(genreId, (counts.get(genreId) ?? 0) + 1)
-      if (genreId.startsWith('source-')) generated.set(genreId, { id: genreId, name: album._onlineGenres?.[0] ?? album._localGenres?.[0] ?? album.rawGenres[0] })
-      return this.albumView(album, genreId)
-    })
-    const genres = [...this.rules.genres, ...generated.values()].filter((genre) => counts.has(genre.id)).map((genre) => ({ ...genre, albumCount: counts.get(genre.id) ?? 0 }))
-    const value = {
-      version: 1, albums, genres,
-      revision: this.revision,
+  catalog() {
+    if (!this.catalogCache?.matches(this.index, this.config.roots)) {
+      this.catalogCache = new LibraryIndex(this.index, this.config.roots)
+    }
+    return this.catalogCache
+  }
+
+  snapshot(summary = false, since) {
+    const catalog = this.catalog()
+    const delta = since !== undefined && since === this.scanDelta?.base ? this.scanDelta : null
+    let views
+    if (delta) {
+      views = this.buildViews(catalog, summary, delta.reused)
+      views.albumOrder = catalog.albums.map(album => album.id)
+    } else {
+      const key = summary ? 'summaryCache' : 'snapshotCache'
+      const cache = this[key]
+      if (cache?.catalog !== catalog || cache.rules !== this.rules) {
+        this[key] = { catalog, rules: this.rules, views: this.buildViews(catalog, summary) }
+      }
+      views = this[key].views
+    }
+    // Task progress may change even when the catalog hasn't changed.
+    return {
+      version: 1, ...views, revision: this.revision, sessionId: this.sessionId,
       roots: this.config.roots.map((root) => this.index.roots.find((entry) => entry.path === root) ?? { path: root, status: 'unscanned' }),
       shelves: (this.config.shelves ?? []).map((entry) => ({ ...entry })),
       scan: { ...this.scanStatus }, polish: { ...(this.polishStatus ?? { running: false }) }, metadata: { ...this.metadataStatus }, onlineEnabled: !!this.config.onlineEnabled, scanWorkers: this.config.scanWorkers ?? 2, autoScanOnStart: !!this.config.autoScanOnStart, enrich: { ...this.enrichStatus },
       introductions: { ...this.introductionsStatus },
       credits: { ...this.creditsStatus },
     }
-    this.snapshotCache = { revision: this.revision, value }
-    return value
   }
 
-  async scan({ roots } = {}) {
+  buildViews(catalog, summary, reused) {
+    const counts = new Map()
+    const generated = new Map()
+    const albums = []
+    for (const album of catalog.albums) {
+      const genreId = resolveGenre(album, this.rules)
+      counts.set(genreId, (counts.get(genreId) ?? 0) + 1)
+      if (genreId.startsWith('source-')) generated.set(genreId, { id: genreId, name: album._folderCategory ?? album._onlineGenres?.[0] ?? album._localGenres?.[0] ?? album.rawGenres[0] })
+      if (!reused?.has(album)) albums.push(this.albumView(album, genreId, summary))
+    }
+    const genres = [...this.rules.genres, ...generated.values()].filter((genre) => counts.has(genre.id)).map((genre) => ({ ...genre, albumCount: counts.get(genre.id) ?? 0 }))
+    catalog.genreCount = counts.size
+    catalog.countedRules = this.rules
+    catalog.countedRevision = this.revision
+    return { albums, genres }
+  }
+
+  async scan({ roots, stateOnly = false } = {}) {
     this.assertNoIntroductionImport()
-    if (this.scanPromise) return this.scanPromise
+    if (this.scanPromise) {
+      await this.scanPromise
+      return stateOnly ? this.state() : this.snapshot()
+    }
     this.scanStatus = { running: true, stopping: false, startedAt: timestamp(), progress: { phase: 'walk', done: 0, total: 0 } }
     this.journalBuffer = []
     this.journalChain = Promise.resolve()
-    try { await fs.rm(this.journalPath(), { force: true }) } catch { /* 旧日志清不掉也不影响本次 */ }
     this.scanStopped = false
     this.scanAbort = new AbortController()
-    // 扫描前的索引：用来识别本次新增的曲目
-    const previousIndex = this.index
+    const base = this.sessionId + '/' + this.revision
+    const originalRules = this.rules
+    const reused = new WeakSet()
     this.scanPromise = (async () => {
       try {
+        try { await fs.rm(this.journalPath(), { force: true }) } catch { /* 旧日志清不掉也不影响本次 */ }
         if (roots !== undefined) await this.updateConfig({ roots })
         await this.reloadRules()
         const nextAlbums = []
@@ -1022,7 +1183,7 @@ export class MusicLibraryStore {
           const previous = this.index.albums.filter((album) => album._root === root)
           const rootStartedAt = Date.now()
           if (this.scanAbort?.signal.aborted) {
-            nextAlbums.push(...previous.map((album) => ({ ...album, offline: !!album.offline })))
+            for (const album of previous) nextAlbums.push({ ...album, offline: !!album.offline })
             nextRoots.push({ path: root, status: 'online' })
             diagnostics.push({ path: root, status: 'online', aborted: true, albums: previous.length, tracks: previous.reduce((total, album) => total + (album.tracks?.length ?? 0), 0), folders: 0, skipped: [], skippedTotal: 0, unreadable: [], unreadableTotal: 0, unknownExtensions: [], durationMs: Date.now() - rootStartedAt })
             continue
@@ -1038,19 +1199,18 @@ export class MusicLibraryStore {
             const folders = walk.folders
             const totalTracks = folders.reduce((total, folder) => total + folder.tracks.length, 0)
             this.scanStatus.progress = { phase: 'read', done: 0, total: totalTracks }
-            const rootAlbums = []
-            const previousById = new Map(previous.map((album) => [album.id, album]))
+            const previousById = this.catalog().byAlbum
             const previousByFolder = new Map()
-            for (const album of previous) {
+            if (this.albumLayout === 'legacy') for (const album of previous) {
               const key = album.folder
               if (!key) continue
               const list = previousByFolder.get(key)
               if (list) list.push(album)
               else previousByFolder.set(key, [album])
             }
-            const categories = new Set(folders.map((folder) => categoryOf(root, folder.folder)))
+            const categories = new Set(folders.filter(entry => entry.folder !== root).map(entry => categoryOf(root, entry.folder)))
             await this.ensureCategories([...categories])
-            let checkpointedAt = Date.now()
+            const folderStats = new Map()
             const grouping = ['album', 'track'].includes(this.config.grouping) ? this.config.grouping : 'folder'
             // 「一首一个文件夹」的曲库里，逐文件夹串行读完全等不到并行：
             // 每个文件夹都要 readdir + stat，机械盘上是几十毫秒。这里按文件夹并发。
@@ -1067,47 +1227,54 @@ export class MusicLibraryStore {
                 readFolders[position] = await this.readAlbum(
                   root, folder,
                   previousById.get(albumEntryId(folder)),
-                  previousByFolder.get(folder.folder),
+                  previousByFolder.get(folder.folder), folderStats, reused,
                 )
                 // 增量日志：只追加这一张专辑，不再周期性重写整份索引。
-                await this.queueJournal(readFolders[position])
+                const album = readFolders[position]
+                if (this.albumLayout === 'deep' && !reused.has(album)) setFolderIdentity(album)
+                // Cached albums already exist in the committed index. After an
+                // interruption some may only exist in the previous journal.
+                if (this.interruptedScan || !reused.has(album)) await this.queueJournal(album)
               }
             }
             await Promise.all(Array.from({ length: Math.min(folderConcurrency, folders.length) }, folderWorker))
-            const ordered = []
+            const splitCards = []
+            const scannedAlbums = []
             for (let position = 0; position < folders.length; position += 1) {
               const album = readFolders[position]
               if (!album) continue
-              const cards = groupFolder(album, grouping, categoryOf(root, folders[position].folder), this.albumLayout)
+              if (this.albumLayout === 'deep' || reused.has(album)) {
+                scannedAlbums.push(album)
+                continue
+              }
+              const cards = groupLegacyFolder(album, grouping, categoryOf(root, folders[position].folder))
               // 一个文件夹拆成了多张卡片：说明文件夹里混着不同专辑，封面要各用各的。
               const split = cards.length > 1 || cards.some((card) => card.tracks.length < album.tracks.length)
-              for (const card of cards) ordered.push({ card, split })
+              for (const card of cards) {
+                scannedAlbums.push(card)
+                if (split) splitCards.push(card)
+              }
+              readFolders[position] = undefined
             }
             // 封面要再读一次文件，机械盘上串行会拖出几十秒；这里按小并发池跑。
             const coverConcurrency = Math.max(1, Math.min(16, Number(process.env.RHINE_COVER_CONCURRENCY || 6)))
             let coverCursor = 0
-            await Promise.all(Array.from({ length: Math.min(coverConcurrency, ordered.length || 1) }, async () => {
+            await Promise.all(Array.from({ length: Math.min(coverConcurrency, splitCards.length) }, async () => {
               for (;;) {
                 if (signal?.aborted) return
                 const index = coverCursor++
-                if (index >= ordered.length) return
-                const job = ordered[index]
-                // 非拆分专辑在 readAlbum 里已经处理过封面；这里只补拆分卡片的
-                // 各自内嵌封面，避免 18 万首时再整库读一遍。
-                if (!job.split) continue
-                try { await this.ensureAlbumCover(job.card, true) } catch { /* 封面失败不影响曲库 */ }
+                if (index >= splitCards.length) return
+                try { await this.ensureAlbumCover(splitCards[index], true) } catch { /* 封面失败不影响曲库 */ }
               }
             }))
-            const scannedAlbums = ordered.map((job) => job.card)
+            let rootAlbums = scannedAlbums
             if (signal?.aborted) {
               // 中途终止：已扫到的覆盖旧数据，没扫到的继续沿用上次结果。
               const scannedIds = new Set(scannedAlbums.map((album) => album.id))
               const kept = previous.filter((album) => !scannedIds.has(album.id))
-              rootAlbums.push(...kept, ...scannedAlbums)
-            } else {
-              rootAlbums.push(...scannedAlbums)
+              rootAlbums = kept.concat(scannedAlbums)
             }
-            nextAlbums.push(...rootAlbums)
+            for (const album of rootAlbums) nextAlbums.push(album)
             nextRoots.push({ path: root, status: 'online' })
             diagnostics.push({
               path: root,
@@ -1126,7 +1293,7 @@ export class MusicLibraryStore {
             if (this.scanAbort?.signal.aborted || error?.name === 'AbortError') {
               // 终止不是目录故障：保留上一次的完整结果，不要把它标成离线。
               nextRoots.push({ path: root, status: 'online' })
-              nextAlbums.push(...previous.map((album) => ({ ...album, offline: !!album.offline })))
+              for (const album of previous) nextAlbums.push({ ...album, offline: !!album.offline })
               diagnostics.push({
                 path: root, status: 'online', aborted: true,
                 albums: previous.length,
@@ -1135,14 +1302,15 @@ export class MusicLibraryStore {
               })
             } else {
               nextRoots.push({ path: root, status: 'offline', error: error.message, code: error.code })
-              nextAlbums.push(...previous.map((album) => ({ ...album, offline: true })))
+              for (const album of previous) nextAlbums.push({ ...album, offline: true })
               diagnostics.push({ path: root, status: 'offline', error: error.message, code: error.code, albums: 0, tracks: 0, durationMs: Date.now() - rootStartedAt })
             }
           }
         }
         // A concurrent online request may have updated the prior objects.
-        const currentById = new Map(this.index.albums.map((entry) => [entry.id, entry]))
+        const currentById = this.catalog().byAlbum
         for (const album of nextAlbums) {
+          if (reused.has(album)) continue
           const current = currentById.get(album.id)
           if (current?.online?.checkedAt && (!album.online?.checkedAt || current.online.checkedAt > album.online.checkedAt)) {
             album.online = current.online
@@ -1191,13 +1359,14 @@ export class MusicLibraryStore {
         this.scanStatus.running = false
         this.scanStatus.stopping = false
         this.scanPromise = null
+        const canReuse = !this.scanStatus.error && !this.scanStatus.stopped &&
+          this.rules === originalRules && base === this.sessionId + '/' + this.revision
         this.onChange()
+        if (canReuse) this.scanDelta = { base, reused }
       }
-      // 元数据核对与在线补全已从扫描里拆出去，改成设置里的手动操作（polish）。
-      // 扫描只做「把文件变成曲库」这一件事，几万首时能快很多。
-      return this.snapshot()
     })()
-    return this.scanPromise
+    await this.scanPromise
+    return stateOnly ? this.state() : this.snapshot()
   }
 
   /** 终止正在进行的扫描：已扫到的曲目保留，稍后可以继续。 */
@@ -1321,19 +1490,14 @@ export class MusicLibraryStore {
     // 把新池拉起来，stopScan 仍要等它读完。
     if (this.scanStatus?.running && this.scanAbort?.signal.aborted) throw SCAN_ABORTED
     const size = Math.max(1, Math.min(8, Number(this.config?.scanWorkers ?? 2)))
-    if (size <= 1) {
-      const fast = { ...(options ?? {}), skipPostHeaders: true, includeChapters: false }
-      const metadata = await this.parseFile(file, fast)
-      const common = metadata?.common ?? {}
-      if (!common.title && !common.artist && !common.album) {
-        return this.parseFile(file, { ...(options ?? {}), includeChapters: false })
-      }
-      return metadata
-    }
+    // 自定义解析器无法传给 worker，必须保留调用方提供的标签解析逻辑。
+    if (this.parseFile !== parseFile) return readMetadata(file, options, this.parseFile.bind(this))
+    if (size <= 1) return readMetadata(file, options)
     if (!this.metadataPool || this.metadataPool.size !== size) {
-      await this.metadataPool?.close()
-      this.metadataPool = new MetadataPool(size, this.parseFile.bind(this))
-      await this.metadataPool.ensure()
+      // 先发布新池，避免并发读首批文件时每首各起一组 worker。
+      const previous = this.metadataPool
+      this.metadataPool = new MetadataPool(size, readMetadata)
+      await Promise.all([this.metadataPool.ensure(), previous?.close()])
     }
     return this.metadataPool.parse(file, options)
   }
@@ -1366,12 +1530,12 @@ export class MusicLibraryStore {
     }
   }
 
-  async readAlbum(root, entry, previous, previousFolderAlbums) {
+  async readAlbum(root, entry, previous, previousFolderAlbums, folderStats = new Map(), reused) {
     abortIfNeeded(this.scanAbort?.signal)
     const id = albumEntryId(entry)
     const titleFor = (albumTracks) => entry.singleFile
-      ? albumTracks?.[0]?._common?.album || albumTracks?.[0]?.title || path.parse(entry.singleFile).name
-      : path.basename(entry.folder) || albumTracks?.[0]?._common?.album || '未命名专辑'
+      ? singleTitle(albumTracks[0])
+      : folderName(entry.folder)
     const upgradeTrackVersion = (track) => track?._metadataVersion === METADATA_VERSION || !COMPATIBLE_METADATA_VERSIONS.has(track?._metadataVersion)
       ? track
       : { ...track, _metadataVersion: METADATA_VERSION }
@@ -1382,18 +1546,37 @@ export class MusicLibraryStore {
     abortIfNeeded(this.scanAbort?.signal)
     let folderMtime
     try {
-      folderMtime = (await fs.stat(entry.folder)).mtimeMs
+      // Loose singles share a parent. Reuse one pending stat per parent per scan.
+      if (entry.singleFile && !folderStats.has(entry.folder)) {
+        folderStats.set(entry.folder, fs.stat(entry.folder))
+      }
+      folderMtime = (await (entry.singleFile ? folderStats.get(entry.folder) : fs.stat(entry.folder))).mtimeMs
     } catch {
       folderMtime = undefined
     }
     abortIfNeeded(this.scanAbort?.signal)
     const filesSignature = hash(entry.tracks.map((file) => path.basename(file)).join('\n'))
-    // 文件夹封面被删/换掉时，目录 mtime 不保证变化；缓存里的 _cover 必须对得上。
-    const coverMatchesEntry = (album) => entry.cover
-      ? album?._cover?.path === entry.cover
-      : album?._cover?.embedded !== false
+    // 外部图片可以原地替换，子目录变化也不一定更新上级目录时间。
+    const fileArtwork = async file => {
+      if (!file) return undefined
+      try {
+        const stat = await fs.stat(file)
+        if (!stat.isFile() || !stat.size) return undefined
+        return { path: file, mime: imageMime(file), version: hash(`${file}:${stat.size}:${stat.mtimeMs}`), embedded: false }
+      } catch { return undefined }
+    }
+    const primary = await fileArtwork(entry.cover)
+    // 已有内嵌图时不访问低优先级文件。首次扫描同样等到确认缺图再读候选图。
+    const checkFallback = !primary && previous?._coverProbed === 2 && !previous._cover?.embedded
+    const fallback = checkFallback ? await fileArtwork(entry.fallbackCover) : undefined
+    const coverMatchesEntry = album => {
+      if (album?._coverProbed !== 2) return false
+      if (primary) return album._cover?.version === primary.version
+      if (album._cover?.embedded) return true
+      return album._cover?.version === fallback?.version
+    }
     // 分组模式下同一文件夹会对应多张卡片，所以按文件夹合并出完整曲目列表再判断。
-    if (!entry.singleFile && Array.isArray(previousFolderAlbums) && previousFolderAlbums.length && folderMtime !== undefined) {
+    if (!entry.singleFile && previousFolderAlbums?.length && (previousFolderAlbums.length > 1 || !previous) && folderMtime !== undefined) {
       const sample = previousFolderAlbums[0]
       const signatureMatches = sample._filesSignature === filesSignature &&
         (sample._folderTrackCount ?? sample.tracks?.length ?? -1) === entry.tracks.length
@@ -1409,7 +1592,7 @@ export class MusicLibraryStore {
             merged.push({ ...track, albumId: id })
           }
         }
-        if (merged.length === entry.tracks.length) {
+        if (merged.length === entry.tracks.length && !merged.some(needsDffRepair)) {
           const album = {
             ...sample,
             offline: false,
@@ -1432,13 +1615,25 @@ export class MusicLibraryStore {
       previous._filesSignature === filesSignature &&
       coverMatchesEntry(previous) &&
       Array.isArray(previous.tracks) &&
-      previous.tracks.length === entry.tracks.length
+      previous.tracks.length === entry.tracks.length && !previous.tracks.some(needsDffRepair)
     ) {
+      // A previously grouped card can be shared with the next generation
+      // only when its folder, layout, and tag schema are still identical.
+      if (reused && this.albumLayout === 'deep' && !previous.offline &&
+          previous._root === root && previous.title === titleFor(previous.tracks) &&
+          previous._folderCategory === categoryOf(root, entry.folder) &&
+          previous.tracks.every(track => track.albumId === id && track._metadataVersion === METADATA_VERSION)) {
+        reused.add(previous)
+        return previous
+      }
       const album = {
         ...previous,
         offline: false,
         title: titleFor(previous.tracks),
-        tracks: previous.tracks.map((track) => ({ ...upgradeTrackVersion(track), albumId: id })),
+        tracks: previous.tracks.map((track) => {
+          const upgraded = upgradeTrackVersion(track)
+          return { ...upgraded, albumId: id }
+        }),
         _folderMtime: folderMtime,
         _filesSignature: filesSignature,
         _folderTrackCount: entry.tracks.length,
@@ -1446,26 +1641,14 @@ export class MusicLibraryStore {
       repairWavAlbum(album)
       return album
     }
-    // 没有封面图时，第一首曲目顺便把内嵌封面读出来，省掉事后再读一遍文件。
-    const coverProbe = !entry.cover && !entry.singleFile ? entry.tracks[0] : undefined
-    // 上次用的是文件夹封面、这次文件夹封面没了：第一首即使标签缓存命中，
-    // 也要重读一次，把它自己的内嵌封面取出来。
-    const previousFolderCoverRemoved = !entry.cover && (previous?._cover?.embedded === false || previousFolderAlbums?.some((album) => album._cover?.embedded === false))
-    let fileCover
-    if (entry.cover) {
-      const stat = await fs.stat(entry.cover)
-      fileCover = { path: entry.cover, mime: imageMime(entry.cover), version: hash(`${entry.cover}:${stat.size}:${stat.mtimeMs}`), embedded: false }
-    }
-    // A single owns its embedded artwork; a matching image is only a fallback.
-    let cover = entry.singleFile ? undefined : fileCover
-    // 真实文件的封面经常是几百 KB 到几 MB；每首读一遍是首扫最贵的一块。
-    // 这里改成「整张专辑只抽一次」，其余曲目只读标签头。
+    let cover = primary
     const storePicture = async (common) => {
-      const picture = common.picture?.find((image) => /front/i.test(image.type ?? '')) ?? common.picture?.[0]
-      if (!picture?.data?.length || picture.data.length >= 30 * 1024 * 1024) return null
+      const images = (common.picture ?? []).filter(image => image?.data?.length && image.data.length < 30 * 1024 * 1024 &&
+        ['image/jpg', 'image/jpeg', 'image/png', 'image/webp'].includes(image.format))
+      const picture = images.find(image => /front/i.test(image.type ?? '')) ?? images[0]
+      if (!picture) return null
       const mime = picture.format === 'image/jpg' ? 'image/jpeg' : picture.format
       const extension = ({ 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' })[mime]
-      if (!extension) return null
       const version = hash(picture.data)
       const target = path.join(this.dataDir, 'artwork', `${version}${extension}`)
       await fs.mkdir(path.dirname(target), { recursive: true })
@@ -1479,7 +1662,7 @@ export class MusicLibraryStore {
     for (const track of previous?.tracks ?? []) previousByPath.set(track._path, track)
 
     // 每首歌的读取互相独立，按小并发池跑，避免几万首时完全串行
-    const readOne = async (file) => {
+    const readOne = async (file, wantsCover) => {
       abortIfNeeded(this.scanAbort?.signal)
       if (this.scanStatus?.progress) this.scanStatus.progress.done += 1
       const stat = await fs.stat(file)
@@ -1491,19 +1674,21 @@ export class MusicLibraryStore {
       const applyOverride = (track) => {
         if (!override) return track
         if (override.artist) track.artist = override.artist
-        if (override.album) track._common.album = override.album
+        if (override.album) {
+          track._tagAlbum ??= track._common.album ?? ''
+          track._common.album = override.album
+        }
         if (Number.isFinite(override.year)) track._common.year = override.year
         return track
       }
-      const needsEmbeddedCover = previousFolderCoverRemoved && file === coverProbe && !old?._embeddedCover
-      if (old?._fingerprint === fingerprint && COMPATIBLE_METADATA_VERSIONS.has(old._metadataVersion) && !needsEmbeddedCover) {
-        const cached = old._metadataVersion === METADATA_VERSION ? old : { ...old, _metadataVersion: METADATA_VERSION }
+      const needsEmbeddedCover = wantsCover && !old?._embeddedCover && !old?._coverChecked
+      if (old?._fingerprint === fingerprint && COMPATIBLE_METADATA_VERSIONS.has(old._metadataVersion) && !needsEmbeddedCover && !needsDffRepair(old)) {
+        const cached = old._metadataVersion === METADATA_VERSION && old.albumId === id ? old : { ...old, albumId: id, _metadataVersion: METADATA_VERSION }
         repairWavTrack(cached)
         return { track: applyOverride(cached), embedded: old._embeddedCover }
       }
       let metadata
       let metadataError
-      const wantsCover = entry.singleFile || file === coverProbe
       try { metadata = await this.parseMetadata(file, { duration: true, skipCovers: !wantsCover }) }
       catch (error) { metadataError = error.message; metadata = { common: {}, format: {} } }
       abortIfNeeded(this.scanAbort?.signal)
@@ -1537,36 +1722,38 @@ export class MusicLibraryStore {
           ...(metadataError ? { metadataError } : {}),
         },
         _embeddedCover: embedded,
+        _coverChecked: wantsCover && !metadataError,
       }
       // 覆盖层：自动核对过的歌手/专辑/年份优先于文件标签
       applyOverride(track)
       return { track, embedded }
     }
 
+    // 按文件名顺序读取到第一张可用内嵌封面为止。命中后其余曲目并行跳过图片。
+    // 封面检查与标签读取共用一次解析，已检查过且没有图片的文件也能命中缓存。
+    while (!cover && cursor < entry.tracks.length) {
+      const result = await readOne(entry.tracks[cursor], true)
+      results[cursor++] = result
+      cover = result.embedded
+    }
     const parallel = Math.max(1, Math.min(8, Number(process.env.RHINE_SCAN_CONCURRENCY || 4)))
-    const workers = Array.from({ length: Math.min(parallel, entry.tracks.length) }, async () => {
-      for (;;) {
-        abortIfNeeded(this.scanAbort?.signal)
+    const workers = Array.from({ length: Math.min(parallel, entry.tracks.length - cursor) }, async () => {
+      while (cursor < entry.tracks.length) {
         const index = cursor++
-        if (index >= entry.tracks.length) return
-        results[index] = await readOne(entry.tracks[index])
+        results[index] = await readOne(entry.tracks[index], false)
       }
     })
     await Promise.all(workers)
     abortIfNeeded(this.scanAbort?.signal)
-    for (const result of results) if (result) tracks.push(result.track)
-    if (!cover) {
-      const firstEmbedded = results.find((result) => result?.embedded)?.embedded
-      if (firstEmbedded) cover = firstEmbedded
-    }
-
-    cover ??= fileCover
-    tracks.sort((a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) || (a.trackNumber ?? 9999) - (b.trackNumber ?? 9999) || a.relativePath.localeCompare(b.relativePath, 'zh-CN', { numeric: true }))
+    for (const result of results) tracks.push(result.track)
+    if (!cover) cover = checkFallback ? fallback : await fileArtwork(entry.fallbackCover)
+    tracks.sort(this.albumLayout === 'deep' ? trackOrder : (a, b) =>
+      (a.discNumber ?? 1) - (b.discNumber ?? 1) || (a.trackNumber ?? 9999) - (b.trackNumber ?? 9999) || titleCollator.compare(a.relativePath, b.relativePath))
     const first = tracks[0]
-    const localGenres = unique(tracks.flatMap((track) => track._common.genres))
+    const localGenres = this.albumLayout === 'deep' ? [] : unique(tracks.flatMap((track) => track._common.genres))
     const releaseId = tracks.map((track) => track._common.releaseId).find((value) => MBID.test(value))
     const releaseGroupId = tracks.map((track) => track._common.releaseGroupId).find((value) => MBID.test(value))
-    const sharedArtist = tracks.length > 1 && tracks.every((track) => (track._common.albumartist || track.artist) === (first?._common.albumartist || first?.artist))
+    const sharedArtist = tracks.length > (this.albumLayout === 'deep' ? 0 : 1) && tracks.every((track) => (track._common.albumartist || track.artist) === (first?._common.albumartist || first?.artist))
     const title = titleFor(tracks)
     const artist = entry.singleFile
       ? first?.artist
@@ -1577,11 +1764,12 @@ export class MusicLibraryStore {
     const unchangedCredits = previous && creditsIdentity(previous) === creditsIdentity({ tracks })
     const album = {
       id, title, artist, year: first?._common.year,
+      _previousAlbumId: tracks.length === 1 && previous?.tracks?.[0]?.id === first.id ? previous._previousAlbumId : undefined,
       _folderMtime: folderMtime,
       _filesSignature: filesSignature,
-      _coverProbed: true,
+      _coverProbed: 2,
       _folderTrackCount: entry.tracks.length,
-      discCount: Math.max(1, ...tracks.map((track) => track._common.discTotal ?? track.discNumber ?? 1)),
+      discCount: tracks.reduce((max, track) => Math.max(max, track._common.discTotal ?? track.discNumber ?? 1), 1),
       localNote: unique(tracks.flatMap((track) => track._common.comments ?? [])).join('\n') || undefined,
       description: unchangedIdentity && previous.descriptionSource?.url ? previous.description : undefined,
       descriptionSource: unchangedIdentity && previous.descriptionSource?.url ? previous.descriptionSource : undefined,
@@ -1603,11 +1791,22 @@ export class MusicLibraryStore {
   }
 
   trackFile(id) {
-    for (const album of this.index.albums) if (this.config.roots.includes(album._root)) {
-      const track = album.tracks.find((entry) => entry.id === id)
-      if (track) return { path: track._path, mime: audioMime(track._path), allowedRoot: album._root }
+    const match = this.catalog().lookup(id)
+    if (!match) return null
+    return { path: match.track._path, mime: audioMime(match.track._path), allowedRoot: match.album._root }
+  }
+
+  lyricContext(id) {
+    const match = this.catalog().lookup(id)
+    if (!match) return {}
+    const { track, album } = match
+    const view = this.albumView(album, undefined, true)
+    return {
+      // 目录名可以是“开车听”等自定义分类。在线匹配优先使用曲目自身的专辑标签。
+      album: { id: album.id, title: track._common?.album || view.title, artist: track._common?.albumartist || view.artist },
+      track: { id, title: track.title, artist: track.artist, duration: track.duration },
+      descriptor: this.trackFile(id),
     }
-    return null
   }
 
   /** 列出某个音乐根目录下的一层子目录，附带专辑数量，供拆分面板选择。 */
@@ -1651,7 +1850,7 @@ export class MusicLibraryStore {
   }
 
   artworkFile(id) {
-    const album = this.index.albums.find((entry) => entry.id === id && this.config.roots.includes(entry._root))
+    const album = this.catalog().byAlbum.get(id)
     const cover = album?._cover
     if (!cover) return null
     // 嵌入封面缓存在 data\artwork 下：索引里可能还留着旧数据目录的绝对路径，
@@ -1917,6 +2116,8 @@ export class MusicLibraryStore {
             break
           }
         }
+        // 正常结束或连续失败提前停止时，保存最后不足 20 张的结果。
+        if (introducedSinceSave) await this.saveIndex()
       } catch (error) { this.introductionsStatus.error = `更新未完成：${error.message}` }
       finally {
         this.introductionsStatus.running = false

@@ -53,6 +53,7 @@ export function legacyEvidence(bytes, fingerprints = {}) {
 }
 
 function forbiddenPath(file) {
+  if (file === 'scripts/library-index.mjs') return false
   return /^(?:public\/)?(?:assets\/(?:music-case-v040|music-cd)\.glb|audio\/(?:observatory-preview\.mp3|score\.json))$/.test(file)
     || /(?:^|\/)(?:music-data[^/]*|artwork|private(?:-[^/]*)?|promo|lighting-reference|motion-research)(?:\/|$)/i.test(file)
     || /(?:^|\/)(?:library-index|genre-rules|config|private-manifest|introductions-result)(?:[.-]|$)/i.test(file)
@@ -132,7 +133,7 @@ export async function inspectDistribution(root, { requireDist = true } = {}) {
     }
   }
   for (const file of sourceFiles.filter(file => file.endsWith('.command'))) {
-    if (!((await fs.stat(path.join(root, file))).mode & 0o111)) fail(file, '启动器缺少可执行权限')
+    if (process.platform !== 'win32' && !((await fs.stat(path.join(root, file))).mode & 0o111)) fail(file, '启动器缺少可执行权限')
   }
 
   if (requireDist) {

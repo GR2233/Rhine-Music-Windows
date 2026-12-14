@@ -136,6 +136,7 @@ export interface MusicLibrary {
   version: 1;
   /** 服务端曲库修订号：只用来判断是否需要重新应用，不参与展示。 */
   revision?: number;
+  sessionId?: string;
   albums: MusicAlbum[];
   genres: MusicGenre[];
   roots: LibraryRoot[];

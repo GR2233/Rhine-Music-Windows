@@ -658,6 +658,57 @@
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.album-location {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 7px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--muted);
+}
+.album-location svg { width: 14px; height: 14px; margin-top: 2px; }
+.music-app[data-theme="day"] .album-location > svg {
+  width: 17px;
+  height: 17px;
+  margin-top: 0;
+  color: color-mix(in srgb, var(--accent) 62%, var(--ink));
+  stroke-width: 1.9;
+  fill: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.music-app[data-theme="day"] .album-location-label {
+  color: color-mix(in srgb, var(--ink) 46%, var(--muted));
+}
+.album-location-path {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  cursor: text;
+  margin: 0 4px;
+}
+.album-location button {
+  display: inline-flex;
+  gap: 4px;
+  margin: -4px 0;
+  padding: 4px 7px;
+  border-radius: 4px;
+  color: var(--ink);
+  background: transparent;
+  font-size: inherit;
+  line-height: inherit;
+  white-space: nowrap;
+  transition: color 150ms ease;
+}
+.album-location button:is(:hover, :focus-visible) {
+  color: color-mix(in srgb, var(--accent) 74%, var(--ink));
+}
+@media (max-width: 480px) {
+  .album-location { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .album-location-path { grid-column: 1 / -1; grid-row: 2; margin: 0; }
+}
 .music-tabs {
   display: flex;
   align-items: center;
@@ -1263,20 +1314,105 @@ html.source-entering #stage canvas {
 .music-identity {
   position: relative;
 }
-.music-source-badge {
-  display: block;
-  width: max-content;
-  margin-top: 5px;
-  padding: 2px 7px;
-  border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent);
-  border-radius: 999px;
-  color: var(--muted);
-  font-size: 8px;
-  line-height: 1.5;
-  letter-spacing: 1.4px;
-  text-transform: uppercase;
+.music-header .music-source-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-height: 40px;
+  border: 0;
+  border-radius: 5px;
+  padding: 3px 6px;
+  background: transparent;
+  color: var(--music-overlay-ink);
+  font-size: 11px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-align: left;
+  white-space: nowrap;
+  transition: color 150ms ease;
 }
-.music-source-badge[hidden] { display: none; }
+.music-app[data-mode="detail"][data-detail-view="lyrics"] .music-source-switch { display: none; }
+.music-source-switch small {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  font-weight: 400;
+  color: color-mix(in srgb, var(--music-overlay-muted) 58%, var(--music-overlay-ink));
+}
+.music-source-switch svg:first-child {
+  color: color-mix(in srgb, var(--accent) 74%, var(--music-overlay-ink));
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.8;
+}
+.music-source-switch svg:last-child { width: 12px; height: 12px; }
+.music-header .music-source-switch:is(:hover, :focus-visible, [aria-expanded=true]) {
+  color: color-mix(in srgb, var(--accent) 74%, var(--music-overlay-ink));
+}
+.music-source-switch[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.music-header .music-source-switch:focus-visible, .album-location button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+.music-app[data-layout="portrait"] .music-identity { justify-content: space-between; }
+@media (max-width: 1180px) {
+  .music-header .music-identity { gap: 12px; }
+  .music-header .music-source-switch { padding-inline: 4px; gap: 4px; }
+  .music-source-switch svg:first-child { display: none; }
+}
+/* 竖屏的第二行只占一行，给返回键和缩略图入口留出位置。 */
+.music-app[data-layout="portrait"] .music-header .music-topnav {
+  display: flex;
+  gap: clamp(3px, 1vw, 9px);
+  justify-content: space-between;
+}
+.music-app[data-layout="portrait"] .music-topnav > button { flex: none; }
+.music-app[data-layout="portrait"] .music-topnav #sync-library-text {
+  display: inline;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.music-app[data-layout="portrait"] .music-header .minimal-transport {
+  flex: 1 1 auto;
+  margin-left: auto;
+}
+.music-header .minimal-transport #transport-track { min-width: 0; flex-shrink: 1; }
+.music-app .music-header .music-topnav { min-width: 0; flex-shrink: 1; }
+.music-app .music-topnav .minimal-transport { min-width: 0; }
+.music-app .music-topnav > button { white-space: nowrap; flex-shrink: 0; }
+.music-app[data-layout="portrait"] .music-topnav .root-switch-button {
+  max-width: clamp(44px, 100vw - 460px, 136px);
+  padding-inline: 7px;
+}
+@media (max-width: 550px) {
+  .music-app[data-layout="portrait"] .music-header .theme-switch { width: 56px; }
+  .music-app[data-layout="portrait"] .music-header .theme-switch span { display: none; }
+  .music-app[data-layout="portrait"] .music-header .nav-search { gap: 0; padding-inline: 6px; }
+  .music-app[data-layout="portrait"] .music-header .minimal-transport { padding-left: 0; }
+  .music-app[data-layout="portrait"] .music-header .root-switch-button { padding-inline: 4px; gap: 1px; }
+}
+@media (max-width: 400px) {
+  .music-app[data-layout="portrait"] .music-header .music-topnav { gap: 2px; }
+  .music-app[data-layout="portrait"] .music-header .music-topnav > button { width: 22px; }
+  .music-app[data-layout="portrait"] .music-header .theme-switch { width: 42px; }
+  .music-app[data-layout="portrait"] .music-header .theme-switch button { padding-inline: 1px; }
+  .music-app[data-layout="portrait"] .music-header .root-switch-button { max-width: 28px; }
+}
+@media (max-width: 1180px) {
+  .music-app .music-header .music-topnav { gap: clamp(4px, 1vw, 12px); }
+  .music-app .music-header .root-switch-button { max-width: 106px; }
+  .music-app .music-header .nav-search-wrap:focus-within {
+    position: absolute;
+    right: 0;
+    z-index: 3;
+    background: var(--surface);
+    border-radius: 16px;
+  }
+  .music-app .music-header .nav-search-panel { max-width: calc(100vw - 44px); }
+  .music-app .music-header .nav-search input:not(:focus) { width: 0; }
+}
 .qq-account {
   display: flex;
   flex-direction: column;

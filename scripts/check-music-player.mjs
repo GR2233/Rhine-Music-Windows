@@ -875,3 +875,17 @@ for (const format of ['DSF', 'DFF']) {
     await settle()
   })
 }
+
+test('progress reads reuse an immutable queue and edits leave old snapshots intact', t => {
+  environment(t)
+  const player = new MusicPlayer({ volume: 0 })
+  const entries = [{ id: 'a' }, { id: 'b' }]
+  player.setQueue(entries)
+  const before = player.state.queue
+  assert.equal(player.state.queue, before)
+  assert.ok(Object.isFrozen(before))
+  player.setQueue(entries.slice(1))
+  assert.equal(player.state.queue.length, 1)
+  assert.equal(before.length, 2)
+  player.dispose()
+})

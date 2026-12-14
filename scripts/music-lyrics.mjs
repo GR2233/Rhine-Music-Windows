@@ -484,22 +484,10 @@ export class MusicLyricsService {
       const key = JSON.stringify([metadata, sourceMode === 'online' ? 'online' : 'auto', providerKey])
       const local = await this.local(descriptor, signal)
       const preferOnline = sourceMode === 'online'
-      const cachedOnline = refresh ? null : this.cached(this.onlineCache, key)
-      // 只有「在线优先」才用缓存的在线结果；本地优先进这里不算数，
-      // 否则明明设了本地优先，却被之前缓存下来的在线版本顶掉。
       const localUsable = local.status === 'synced' || local.status === 'instrumental'
-      if (cachedOnline && cachedOnline.status === 'synced' && (preferOnline || !localUsable)) return { ...cachedOnline, trackId }
-      // 手动「重新查找」= 明确要在线版本，跳过本地
-      if (!refresh && !preferOnline && (local.status === 'synced' || local.status === 'instrumental')) {
-        // 后台顺手升级一次在线歌词（可能带逐字时间轴），下次请求就能用上；
-        // 先返回本地，界面不为此等待。
-        if (online && !cachedOnline && metadata.title && !unknownArtist(metadata.artist)) {
-          const loose = new AbortController()
-          void this.sharedOnline(key, metadata, loose.signal, providers).catch(() => {})
-        }
-        return { ...local, trackId }
-      }
-      const cached = cachedOnline
+      // 刷新只绕过在线缓存。自动模式有可用本地歌词时，无需启动后台请求。
+      if (!online || (localUsable && !preferOnline)) return { ...local, trackId }
+      const cached = refresh ? null : this.cached(this.onlineCache, key)
       // 在线没找到（或出错）时回到本地：本地有可用歌词就用本地，而不是给一个空结果
       const select = (result) => {
         if (result && result.status === 'synced') return { ...result, trackId }
@@ -507,7 +495,6 @@ export class MusicLyricsService {
         return { ...result, trackId }
       }
       if (cached) return select(cached)
-      if (!online) return { ...local, trackId }
       if (!metadata.title || unknownArtist(metadata.artist)) return select(missing('歌曲名称或歌手标签不完整，未发起在线查询。'))
       return select(await this.sharedOnline(key, metadata, signal, providers))
     } catch (error) {

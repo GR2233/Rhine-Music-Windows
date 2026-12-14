@@ -231,6 +231,18 @@ test('production queue deletion while next decoding is held cannot play the dele
   assert.equal(f.transport.state.currentTrack.id, 'a')
 })
 
+test('deleting an already scheduled successor stops only the removed source', async t => {
+  const f = transportFixture(t)
+  await f.transport.play('a', f.tracks); await settle()
+  assert.equal(f.sources.length, 2)
+  f.transport.setQueue([f.tracks[0]])
+  assert.equal(f.sources[1].stopped, true)
+  assert.ok(!f.sources[0].stopped)
+  f.context.currentTime = .16; f.sources[0].onended()
+  assert.equal(f.transport.state.transport, 'idle')
+  assert.equal(f.transport.state.currentTrack.id, 'a')
+})
+
 test('production mode changes preserve a paused position and cannot autoplay', async t => {
   const f = transportFixture(t)
   await f.transport.play('a', f.tracks); await settle()

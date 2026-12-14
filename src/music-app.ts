@@ -25,6 +25,7 @@ import { MusicOverviewUI } from "./music-overview-ui";
 import { overviewArtists } from "./music-overview-artists";
 import { normalizeMusicArrayMode, type MusicArrayMode } from "./music-array-layout";
 import { DocumentDecryption } from "./document-decryption";
+import { albumIndex, findTrack, invalidateTracks, libraryCoreHash, readLibrary, sameShelf } from "./library-view";
 import { installDesktopBridge } from "./desktop-bridge";
 import { installPerfHud } from "./perf-hud";
 import { LibraryDrawer } from "./library-drawer";
@@ -173,6 +174,7 @@ const preferences = {
     // would otherwise take precedence over the user's old fade-off choice.
     songTransition: undefined as SongTransitionMode | undefined,
     showSongTransitionControl: true,
+    miniPlayerEnabled: true,
     bgm: true,
     bgmVolume: 0.18,
     sound: true,
@@ -201,6 +203,7 @@ const preferences = {
       volume: number;
       songTransition: SongTransitionMode;
       showSongTransitionControl: boolean;
+      miniPlayerEnabled: boolean;
       songFade: boolean;
       bgm: boolean;
       bgmVolume: number;
@@ -223,6 +226,7 @@ const preferences = {
 for (const key of ["developerMode", "motionDebug", "lighting"]) delete (preferences as Record<string, unknown>)[key];
 preferences.songTransition = normalizeSongTransition(preferences.songTransition, preferences.songFade);
 preferences.showSongTransitionControl = preferences.showSongTransitionControl !== false;
+preferences.miniPlayerEnabled = preferences.miniPlayerEnabled !== false;
 delete preferences.songFade;
 let renderQuality = normalizeQuality(
   preferences.renderQuality || qualityPresets[preferences.quality],
@@ -381,7 +385,6 @@ const player = new MusicPlayer({
 installDesktopBridge(player);
 installPerfHud();
 const libraryDrawer = new LibraryDrawer(player);
-startDesktopBridge();
 libraryDrawer.syncTheme(preferences.theme);
 const themeNames: Record<Theme, string> = {
   day: "晨雾",
@@ -496,7 +499,13 @@ stage.innerHTML = `
     <div class="locate-fog-layer locate-fog-sides"></div>
   </div>
   <header class="music-header">
-    <div class="music-identity"><a class="music-brand" href="/" aria-label="Rhine Music 音乐库"><strong>RHINE LAB</strong><span>MUSIC ARCHIVE <i>／</i> 私人音乐终端</span></a><span class="music-source-badge" data-source-badge hidden></span></div>
+    <div class="music-identity"><a class="music-brand" href="/" aria-label="RHINE LAB · 切换音源" aria-haspopup="dialog"><strong>RHINE LAB</strong><span>MUSIC ARCHIVE <i>／</i> 私人音乐终端</span></a>
+      <button type="button" id="source-switch" class="music-source-switch" aria-haspopup="dialog" aria-expanded="false" title="切换音源">
+        ${svg('<path d="M3 8h17l-4-4M21 16H4l4 4"/>')}
+        <span>切换音源<small data-source-badge>${sourceLabel(sourceMode)}</small></span>
+        ${svg('<path d="m6 9 6 6 6-6"/>')}
+      </button>
+    </div>
     <nav class="music-topnav" aria-label="音乐终端导航">
       <button data-action="search" aria-label="音乐库">${icons.folder}<span>音乐库</span></button>
       <button data-action="sync-library" id="sync-library" aria-label="同步音乐库" title="重新扫描音乐文件夹，把新增、删除和改动过的歌曲同步进来"><span id="sync-library-text">同步</span></button>
@@ -777,14 +786,13 @@ function genreName(id: string) {
   return genres.find((g) => g.id === id)?.name || "未分类";
 }
 function currentAlbum() {
-  return albums.find((a) => a.id === records[selected]?.id);
+  return albumIndex(albums).get(records[selected]?.id);
 }
 /** 全部歌曲抽屉可以播放当前专辑架之外的歌，封面和媒体信息要回退到全库查找。 */
 function albumForTrack(track?: MusicTrack | null): MusicAlbum | undefined {
   const id = track?.albumId;
   if (!id) return undefined;
-  return (fullAlbums ?? library.albums).find((album) => album.id === id) ??
-    albums.find((album) => album.id === id);
+  return albumIndex(fullAlbums ?? library.albums).get(id) ?? albumIndex(albums).get(id);
 }
 function formatList(a: MusicAlbum) {
   return (
@@ -819,7 +827,7 @@ function cover(a: MusicAlbum, className = "") {
 document.addEventListener("error", (event) => {
   const image = event.target;
   if (!(image instanceof HTMLImageElement) || !image.dataset.albumCover) return;
-  const album = albums.find(item => item.id === image.dataset.albumCover);
+  const album = albumIndex(albums).get(image.dataset.albumCover ?? "");
   delete image.dataset.albumCover; // A failed fallback must not retry recursively.
   if (album) { image.src = generatedCoverDataUrl(album); image.alt = `${album.title}排印封面`; }
 }, true);
@@ -1074,8 +1082,9 @@ function fit() {
   }
 }
 document.addEventListener("click", (event) => {
-  const brand = (event.target as HTMLElement).closest(".music-brand");
-  if (!brand) return;
+  const trigger = (event.target as HTMLElement).closest<HTMLElement>(".music-brand, #source-switch");
+  if (!trigger) return;
+  sourceTrigger = trigger;
   event.preventDefault();
   openSourcePicker();
 }, true);
@@ -1098,6 +1107,7 @@ async function request<T>(url: string, body?: unknown): Promise<T> {
   return data as T;
 }
 interface MusicLibraryState {
+  sessionId?: string;
   revision: number;
   counts: { albums: number; tracks: number; genres: number };
   scan: MusicLibrary["scan"];
@@ -1110,6 +1120,7 @@ interface MusicLibraryState {
 }
 
 let libraryRevision = -1;
+let librarySession: string | undefined;
 
 let loadFailures = 0;
 
@@ -1141,21 +1152,30 @@ async function loadLibrary(force = false) {
     if (frameDisposed || ((!ready || document.hidden) && !force)) return;
     apiAvailable = true;
     loadFailures = 0;
-    const needsFull = !libraryReceived || force || state.revision !== libraryRevision;
+    const restarted = librarySession !== undefined && state.sessionId !== librarySession;
+    const needsFull = !libraryReceived || force || state.revision !== libraryRevision || restarted;
     if (needsFull) {
       const lazy = lazyLibraryWanted(Number(state.counts?.tracks ?? 0));
-      lazyLibraryActive = lazy;
-      if (lazy) liteIndexLoaded = false;
-      const next = await request<MusicLibrary>(lazy ? "/api/library/summary" : "/api/library");
+      const base = !force && !lazyLibraryActive && sourceMode === "local" && library.albums === fullAlbums
+        ? library : undefined;
+      const next = lazy ? await request<MusicLibrary>("/api/library/summary") : await readLibrary(request, base);
       if (frameDisposed || ((!ready || document.hidden) && !force)) return;
-      libraryRevision = state.revision;
+      if (stateVersion !== libraryStateVersion || boot?.active) {
+        pollTimer = setTimeout(() => void loadLibrary(), 800);
+        return;
+      }
+      lazyLibraryActive = lazy;
+      liteIndexLoaded = false;
+      hydratedAlbumIds.clear();
       if (sourceMode !== "local") {
         // 在线音源模式下只更新本地快照，货架保持在线内容。
         localAlbums = next.albums;
         localGenres = next.genres;
-      } else if (stateVersion === libraryStateVersion && !boot?.active) {
-        await receiveLibrary(next, force);
+      } else {
+        await receiveLibrary(next, force || restarted);
       }
+      libraryRevision = next.revision ?? state.revision;
+      librarySession = next.sessionId ?? state.sessionId;
       if (!boot?.active) maybeRestoreSource();
     } else {
       // 曲库没变：只把状态字段并进来，重画状态区，不动货架。
@@ -1236,9 +1256,15 @@ function liteTrackFromServer(raw: {
 /** 分页拉轻量曲目并挂回各自专辑，保持旧的 album.tracks 结构可用。 */
 async function attachLiteTracks(target: MusicLibrary): Promise<void> {
   const byAlbum = new Map<string, MusicTrack[]>();
+  const originalAlbums = target.albums;
   let offset = 0;
   for (;;) {
-    const page = await request<{ total: number; offset: number; tracks: Record<string, unknown>[] }>(`/api/library/track-index?offset=${offset}&limit=20000`);
+    const page = await request<{ total: number; offset: number; sessionId?: string; revision?: number; tracks: Record<string, unknown>[] }>(`/api/library/track-index?offset=${offset}&limit=20000`);
+    if (target !== library || originalAlbums !== library.albums || sourceMode !== "local") return;
+    if (page.sessionId !== target.sessionId || (page.revision !== undefined && page.revision !== target.revision)) {
+      await loadLibrary(true);
+      return;
+    }
     for (const raw of page.tracks ?? []) {
       const track = liteTrackFromServer(raw as unknown as Parameters<typeof liteTrackFromServer>[0]);
       const list = byAlbum.get(track.albumId);
@@ -1248,15 +1274,18 @@ async function attachLiteTracks(target: MusicLibrary): Promise<void> {
     offset += page.tracks?.length ?? 0;
     if (!page.tracks?.length || offset >= page.total) break;
   }
+  const trackCollator = new Intl.Collator("zh-CN", { numeric: true });
   for (const album of target.albums) {
     if (attachKeepsHydrated(album)) continue;
     const tracks = byAlbum.get(album.id);
     album.tracks = (tracks ?? []).sort((a, b) =>
       (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
       (a.trackNumber ?? 9999) - (b.trackNumber ?? 9999) ||
-      a.title.localeCompare(b.title, "zh-CN", { numeric: true }));
+      trackCollator.compare(a.title, b.title));
     album.trackCount = album.tracks.length;
   }
+  invalidateTracks(target.albums);
+  liteIndexLoaded = true;
   (window as unknown as { __rhineLazyLibrary?: boolean }).__rhineLazyLibrary = true;
 }
 
@@ -1266,12 +1295,8 @@ let liteIndexLoading: Promise<void> | null = null;
 /** 只在搜索、播放范围、歌单等需要全库曲目的功能被使用时才拉轻量索引。 */
 async function ensureLiteIndex(): Promise<void> {
   if (!lazyLibraryActive || liteIndexLoaded) return;
-  liteIndexLoading ??= (async () => {
-    await attachLiteTracks(library);
-    trackMapCache = null;
-    liteIndexLoaded = true;
-  })().finally(() => { liteIndexLoading = null; });
-  await liteIndexLoading;
+  liteIndexLoading ??= attachLiteTracks(library).finally(() => { liteIndexLoading = null; });
+  try { await liteIndexLoading; } catch { notify("曲目索引加载失败，请重试。"); }
 }
 
 /** 已从单专辑接口水合过的专辑，保留完整字段，不被轻量索引覆盖。 */
@@ -1281,19 +1306,22 @@ function attachKeepsHydrated(album: MusicAlbum): boolean {
 
 /** 打开专辑详情时把轻量曲目升级成完整字段（码率、制作信息等）。 */
 function hydrateAlbumDetail(albumId: string): void {
-  if (!lazyLibraryActive || !albumId || hydratedAlbumIds.has(albumId)) return;
+  if (sourceMode !== "local" || !lazyLibraryActive || !albumId || hydratedAlbumIds.has(albumId)) return;
+  const originalAlbums = library.albums;
   hydratedAlbumIds.add(albumId);
   void request<MusicAlbum>(`/api/album/${encodeURIComponent(albumId)}`).then((detail) => {
-    const album = library.albums.find((item) => item.id === detail.id);
+    if (originalAlbums !== library.albums) return;
+    const album = albumIndex(originalAlbums).get(detail.id);
     if (!album) return;
     album.tracks = (detail.tracks ?? []).map((track) => ({ ...track, albumId: album.id, relativePath: track.relativePath ?? "" }));
     album.trackCount = album.tracks.length;
+    invalidateTracks(library.albums);
     album.producers = detail.producers ?? album.producers;
     album.creditsLookup = detail.creditsLookup ?? album.creditsLookup;
     album.description = detail.description ?? album.description;
     album.introduction = detail.introduction ?? album.introduction;
     if (currentAlbum()?.id === album.id) renderDetail();
-  }).catch(() => { hydratedAlbumIds.delete(albumId); });
+  }).catch(() => { if (originalAlbums === library.albums) hydratedAlbumIds.delete(albumId); });
 }
 
 // ---- 音乐文件夹 / 自动拆分：只切换“当前显示哪个专辑架”，不触发扫描 ----
@@ -1381,7 +1409,7 @@ function applyShelfFilter(target: MusicLibrary): void {
   const present = new Set(albums.map((album) => album.genreId));
   target.albums = albums;
   target.genres = fullGenres.filter((genre) => present.has(genre.id));
-  trackMapCache = null;
+  invalidateTracks(target.albums);
 }
 
 function renderRootSwitch(): void {
@@ -1664,19 +1692,21 @@ async function receiveLibrary(next: MusicLibrary, force = false) {
   const scanCompleted = libraryReceived && !next.scan.running && !next.scan.error &&
     !!next.scan.finishedAt && next.scan.finishedAt !== previousScan.finishedAt;
   const scanFailed = libraryReceived && previousScan.running && !next.scan.running && !!next.scan.error;
-  libraryReceived = true;
   const previousIntroductionRun = library.introductions;
   const previousCreditsRun = library.credits;
   // 曲库可能几十万首：只比较 revision 与轻量核心哈希，不再整库 JSON 字符串化。
-  const changed = !libraryReceived || next.revision !== library.revision ||
+  const changed = !libraryReceived || next.sessionId !== library.sessionId || next.revision !== library.revision ||
     next.albums.length !== library.albums.length;
-  const metadataOnly = changed && !force && !demo &&
+  libraryReceived = true;
+  const metadataOnly = changed && !force && !demo && !lazyLibraryActive &&
     JSON.stringify(next.genres) === JSON.stringify(library.genres) &&
     libraryCoreHash(next) === libraryCoreHash(library);
   const previousCurrentCredits = JSON.stringify([currentAlbum()?.producers, currentAlbum()?.creditsLookup]);
   const previousCurrentIntroduction = introductionContentKey(currentAlbum());
   // 服务端快照只带展示必需字段：这里补回客户端内部使用的派生字段。
+  const previousAlbums = albumIndex(library.albums);
   for (const album of next.albums) {
+    if (previousAlbums.get(album.id) === album) continue;
     for (const track of album.tracks) {
       if (track.albumId !== album.id) track.albumId = album.id;
       if (!track.audioUrl) track.audioUrl = `/api/audio/${track.id}`;
@@ -1685,6 +1715,8 @@ async function receiveLibrary(next: MusicLibrary, force = false) {
   }
   fullAlbums = next.albums;
   fullGenres = next.genres;
+  localAlbums = fullAlbums;
+  localGenres = fullGenres;
   applyShelfFilter(next);
   library = next;
   renderRootSwitch();
@@ -1692,7 +1724,7 @@ async function receiveLibrary(next: MusicLibrary, force = false) {
   if (library.credits?.running) creditsRequestError = "";
   if (metadataOnly) {
     // Importing reading material must not reset the column, scene, tracks or scroll.
-    const byId = new Map(next.albums.map((album) => [album.id, album]));
+    const byId = albumIndex(next.albums);
     albums = albums.map((album) => byId.get(album.id) || album);
     for (const record of records) {
       const album = byId.get(record.id);
@@ -1730,40 +1762,6 @@ function albumWithoutCredits(album: MusicAlbum) {
   const { producers: _producers, creditsLookup: _lookup, ...detail } = album;
   return detail;
 }
-let coreHashCache: { revision: number | undefined; value: number } | null = null;
-
-/** 只覆盖「改一张专辑的信息会变」的字段：用来判断这次变化是不是纯资料更新。 */
-function libraryCoreHash(lib: MusicLibrary): number {
-  if (coreHashCache && coreHashCache.revision === lib.revision) return coreHashCache.value;
-  let hash = 2166136261;
-  const mix = (value: string | number | undefined) => {
-    const text = value === undefined || value === null ? "" : String(value);
-    for (let index = 0; index < text.length; index += 1) {
-      hash ^= text.charCodeAt(index);
-      hash = Math.imul(hash, 16777619);
-    }
-  };
-  for (const album of lib.albums) {
-    mix(album.id);
-    mix(album.title);
-    mix(album.artist);
-    mix(album.year);
-    mix(album.discCount);
-    for (const track of album.tracks) {
-      mix(track.id);
-      mix(track.title);
-      mix(track.artist);
-      mix(track.trackNumber);
-      mix(track.discNumber);
-      mix(track.duration);
-      mix(track.format);
-    }
-  }
-  const value = hash >>> 0;
-  coreHashCache = { revision: lib.revision, value };
-  return value;
-}
-
 function albumWithoutSupplementalMetadata(album: MusicAlbum) {
   const { description: _description, descriptionSource: _source, introduction: _introduction, ...detail } = albumWithoutCredits(album);
   return detail;
@@ -2028,9 +2026,13 @@ async function applySource(next: SourceMode, force = false): Promise<void> {
     notify("本地曲库还没准备好，稍后再试一次");
     return;
   }
-  library.albums = localAlbums;
-  library.genres = localGenres ?? library.genres;
+  fullAlbums = localAlbums;
+  fullGenres = localGenres ?? library.genres;
+  applyShelfFilter(library);
+  library.revision = libraryRevision;
+  library.sessionId = librarySession;
   sourceMode = "local";
+  hydratedAlbumIds.clear();
   rememberSourceMode("local");
   document.documentElement.dataset.rhineSource = "local";
   renderSourceBadge();
@@ -2044,13 +2046,13 @@ function renderSourceBadge(): void {
   document.documentElement.dataset.rhineSource = sourceMode;
   const badge = document.querySelector<HTMLElement>("[data-source-badge]");
   if (badge) {
-    badge.hidden = sourceMode === "local";
     badge.textContent = sourceLabel(sourceMode);
   }
   const brand = document.querySelector<HTMLElement>(".music-brand");
   if (brand) brand.dataset.source = sourceMode;
 }
 
+let sourceTrigger: HTMLElement | null = null;
 let sourcePicker: HTMLElement | null = null;
 let pickerIndex = 0;
 
@@ -2083,6 +2085,7 @@ function openSourcePicker(): void {
       <p class="source-picker-hint">↑ ↓ 选择 · Enter 进入 · Esc 取消</p>
     </div>`;
   document.body.append(sourcePicker);
+  $("#source-switch").setAttribute("aria-expanded", "true");
   // 主题与配色：面板挂在 body 上拿不到 .music-app 的变量，这里显式带过去。
   const app = document.querySelector<HTMLElement>(".music-app");
   if (app) {
@@ -2111,16 +2114,21 @@ function outsidePicker(event: PointerEvent): void {
 function renderPickerActive(): void {
   if (!sourcePicker) return;
   sourcePicker.querySelectorAll<HTMLElement>("[data-pick]").forEach((button) => {
-    button.classList.toggle("is-active", Number(button.dataset.index) === pickerIndex);
+    const active = Number(button.dataset.index) === pickerIndex;
+    button.classList.toggle("is-active", active);
+    button.tabIndex = active ? 0 : -1;
+    if (active) button.focus({ preventScroll: true });
   });
 }
 
 function pickerKeys(event: KeyboardEvent): void {
   if (!sourcePicker) return;
+  // 弹窗内的方向键、空格和 Esc 不应同时操作背后的专辑架。
+  event.stopPropagation();
   if (event.key === "Escape") { event.preventDefault(); closeSourcePicker(); return; }
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Tab") {
     event.preventDefault();
-    const step = event.key === "ArrowDown" ? 1 : -1;
+    const step = event.key === "ArrowUp" || (event.key === "Tab" && event.shiftKey) ? -1 : 1;
     let next = pickerIndex;
     for (let guard = 0; guard < PICKER_ITEMS.length; guard += 1) {
       next = (next + step + PICKER_ITEMS.length) % PICKER_ITEMS.length;
@@ -2130,7 +2138,7 @@ function pickerKeys(event: KeyboardEvent): void {
     renderPickerActive();
     return;
   }
-  if (event.key === "Enter") {
+  if (event.key === "Enter" || event.code === "Space") {
     event.preventDefault();
     const item = PICKER_ITEMS[pickerIndex];
     if (item && !item.disabled) choosePickerItem(item.value as SourceMode);
@@ -2153,6 +2161,9 @@ function closeSourcePicker(immediate = false): void {
   document.removeEventListener("keydown", pickerKeys, true);
   document.removeEventListener("pointerdown", outsidePicker, true);
   if (!picker) return;
+  $("#source-switch").setAttribute("aria-expanded", "false");
+  sourceTrigger?.focus({ preventScroll: true });
+  sourceTrigger = null;
   if (immediate) { picker.remove(); return; }
   picker.classList.add("is-closing");
   window.setTimeout(() => picker.remove(), 360);
@@ -2352,15 +2363,15 @@ async function applyLibrary() {
   const previousId = currentAlbum()?.id;
   const previousAlbum = currentAlbum();
   const previousDetail = JSON.stringify(currentAlbum());
-  const visualKey = (items: MusicAlbum[], groups: MusicGenre[]) =>
-    JSON.stringify([
-      items.map((a) => [a.id, a.title, a.artist, a.genreId, a.coverUrl]),
-      groups.map((g) => [g.id, g.name]),
-    ]);
-  const oldVisual = visualKey(albums, genres);
+  const previousAlbums = albums;
+  const previousGenres = genres;
   if (library.albums.length) demo = false;
   albums = orderMusicAlbums(demo ? demoAlbums : library.albums, preferences.sortMode);
   overviewUI.setArtists(overviewArtists(albums));
+  if (playerState?.currentTrack) {
+    paintNowPlaying();
+    syncMediaSession(playerState);
+  }
   if (!albums.length && overview) setOverview(false, false);
   genres = orderedGenres(demo ? demoGenres : library.genres);
   setMusicAlbums(albums, genres, preferences.sortMode);
@@ -2379,7 +2390,7 @@ async function applyLibrary() {
   if (records[selected]) {
     columnMemory.set(archiveColumns[fileLocation(selected).lane], records[selected].id);
   }
-  if (scene && ready && oldVisual !== visualKey(albums, genres)) {
+  if (scene && ready && !sameShelf(previousAlbums, albums, previousGenres, genres)) {
     const reopen = presentation.openingOrDetail;
     cancelTrackReveal();
     libraryRebuilding = true;
@@ -2651,7 +2662,8 @@ function stepAlbum(offset: number) {
   const delta = preferences.arrayMode === "realistic" ? target - ordinal : step;
   // A boundary input must not restart a detail handoff or cancel track focus.
   if (!delta) return;
-  select(files[target], { axis: "row", direction: Math.sign(delta) || 1 });
+  // 一帧可能合并多步滚轮输入。唱片架和标尺必须与选中专辑移动相同的格数。
+  select(files[target], { axis: "row", direction: delta });
 }
 /** Column arrows and overview entry obey one browsing-position preference. */
 function resolveColumnSelection(lane: number): { index: number; row?: number } {
@@ -2822,6 +2834,11 @@ function openLyricStage() {
 
 function closeLyricStage() {
   lyricStage?.close();
+  if (ready && !frameDisposed && !frameSuspended && !frameHandle) {
+    frameLast = 0;
+    frameAccumulator = 0;
+    frameHandle = requestAnimationFrame(frame);
+  }
 }
 
 function toggleLyricStage() {
@@ -2900,11 +2917,17 @@ function renderDetail(instant = false) {
   if (!sameAlbum) { detailViewScroll.info = 0; detailViewScroll.lyrics = 0; }
   detailIdentity = a.id;
   const showAbout = sourceMode === "local";
+  const folder = showAbout && !demo ? a.folder : "";
   if (!showAbout) activeTab = "tracks";
   article.innerHTML = `<div class="detail-overline"><span>ALBUM ${String(selected + 1).padStart(3, "0")}</span><div class="detail-view-switch" role="group" aria-label="详情内容"><button type="button" data-detail-view="info" aria-pressed="${detailView === "info"}">专辑资料</button><button type="button" data-detail-view="lyrics" aria-pressed="${detailView === "lyrics"}">歌词</button><button type="button" data-action="edit-album" title="编辑专辑信息">编辑</button></div></div>
     <h1 title="${esc(a.title)}">${albumTitleMarkup(a.title)}</h1><p class="detail-artist">${esc(a.artist)}${a.offline ? '<span class="offline-badge">目录离线</span>' : ""}</p>
     <div id="album-info-panel" ${detailView === "info" ? "" : "hidden"}>
     <div class="album-facts">${fields.map(([name, value]) => `<div><small>${name}</small><span>${esc(String(value))}</span></div>`).join("")}</div>
+    ${folder ? `<div class="album-location">
+      ${icons.folder}<span class="album-location-label">本地路径</span>
+      <span class="album-location-path" dir="auto">${esc(folder)}</span>
+      <button type="button" data-action="copy-folder" aria-label="复制本地路径" title="复制文件夹路径">${svg('<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V3H3v12h2"/>')}复制</button>
+    </div>` : ""}
     <div class="music-tabs" role="tablist" aria-label="专辑信息"><button role="tab" id="tab-tracks" data-tab="tracks" tabindex="${activeTab === "tracks" ? 0 : -1}" aria-selected="${activeTab === "tracks"}" aria-controls="album-tab-content"><span>01</span> 歌单</button>${showAbout ? `<button role="tab" id="tab-about" data-tab="about" tabindex="${activeTab === "about" ? 0 : -1}" aria-selected="${activeTab === "about"}" aria-controls="album-tab-content"><span>02</span> 专辑介绍</button>` : ""}<i class="music-tab-indicator" aria-hidden="true"></i></div>
     <div id="album-tab-content" role="tabpanel" aria-labelledby="tab-${activeTab}">${activeTab === "tracks" || !showAbout ? trackList(a, discs) : albumAbout(a)}</div>
     <nav class="detail-album-navigation" aria-label="切换专辑"><button type="button" data-action="prev" aria-label="上一张专辑">↑ 上一张</button><button type="button" data-action="next" aria-label="下一张专辑">下一张 ↓</button></nav></div>
@@ -3272,7 +3295,7 @@ let prefetchedOnlineKey = "";
 function prefetchOnlineNext(): void {
   if (!playerState || sourceMode === "local") return;
   const queue = playerState.queue;
-  const index = queue.findIndex((item) => item.id === playerState.currentTrack?.id);
+  const index = playerState.currentIndex;
   if (index < 0 || queue.length < 2) return;
   const ref = onlineQualityRef(queue[(index + 1) % queue.length]);
   if (!ref || ref.key === prefetchedOnlineKey) return;
@@ -3300,8 +3323,9 @@ const paintNowPlaying = () => {
   const album = albumForTrack(track);
   seekTitle.textContent = track.title || "—";
   seekArtist.textContent = [track.artist, album?.title].filter(Boolean).join(" · ");
-  if (album?.coverUrl) seekCover.src = album.coverUrl;
-  else seekCover.removeAttribute("src");
+  if (album?.coverUrl) {
+    if (seekCover.getAttribute("src") !== album.coverUrl) seekCover.src = album.coverUrl;
+  } else seekCover.removeAttribute("src");
   paintOnlineQuality(track);
   prefetchOnlineNext();
 };
@@ -3537,32 +3561,8 @@ let queueOpen = false;
 let queueRowHeight = 50;
 let queuePaintFrame = 0;
 
-// 只存「id → 曲目」和「专辑 id → 专辑」两张表，避免给每首歌再包一层对象。
-let trackMapCache: {
-  albums: MusicAlbum[];
-  tracks: Map<string, MusicTrack>;
-  albumById: Map<string, MusicAlbum>;
-} | null = null;
-
-function trackMaps() {
-  if (trackMapCache && trackMapCache.albums === library.albums) return trackMapCache;
-  const tracks = new Map<string, MusicTrack>();
-  const albumById = new Map<string, MusicAlbum>();
-  for (const album of library.albums) {
-    albumById.set(album.id, album);
-    for (const track of album.tracks) tracks.set(track.id, track);
-  }
-  trackMapCache = { albums: library.albums, tracks, albumById };
-  return trackMapCache;
-}
-
-function lookupTrack(trackId: string): { track: MusicTrack; album: MusicAlbum } | undefined {
-  if (!trackId) return undefined;
-  const { tracks, albumById } = trackMaps();
-  const track = tracks.get(trackId);
-  if (!track) return undefined;
-  const album = albumById.get(track.albumId ?? "");
-  return album ? { track, album } : undefined;
+function lookupTrack(trackId: string) {
+  return trackId ? findTrack(library.albums, trackId) : undefined;
 }
 
 const QUEUE_EMPTY = '<li class="queue-empty">队列为空，先播一首歌</li>';
@@ -3704,15 +3704,29 @@ if ("mediaSession" in navigator) {
 /** 把封面转成 PNG 交给外壳：GDI+ 无法解码 WebP，网页端解码则没有限制。 */
 let lastMiniCoverUrl = "";
 
+function syncMiniPreference() {
+  const bridge = (window as unknown as { chrome?: { webview?: { postMessage(value: string): void } } }).chrome?.webview;
+  if (!bridge) return;
+  bridge.postMessage(preferences.miniPlayerEnabled ? "mini:on" : "mini:off");
+  lastMiniCoverUrl = "";
+  if (preferences.miniPlayerEnabled) {
+    publishDesktopState(true);
+    publishMiniCover(albumForTrack(player.state.currentTrack)?.coverUrl ?? "");
+  }
+}
+
 function publishMiniCover(url: string) {
+  if (!preferences.miniPlayerEnabled) return;
   const bridge = (window as unknown as { chrome?: { webview?: { postMessage: (value: string) => void } } }).chrome?.webview;
   if (!bridge) return;
   if (url === lastMiniCoverUrl) return;
   lastMiniCoverUrl = url;
-  if (!url) { bridge.postMessage("cover:"); return; }
+  bridge.postMessage("cover:");
+  if (!url) return;
   const image = new Image();
   image.crossOrigin = "anonymous";
   image.onload = () => {
+    if (lastMiniCoverUrl !== url) return;
     try {
       const size = 256;
       const canvas = document.createElement("canvas");
@@ -3733,23 +3747,29 @@ function publishMiniCover(url: string) {
       bridge.postMessage("cover:");
     }
   };
-  image.onerror = () => bridge.postMessage("cover:");
+  image.onerror = () => { if (lastMiniCoverUrl === url) bridge.postMessage("cover:"); };
   image.src = url;
 }
 
+let mediaTrack: MusicTrack | null = null;
+let mediaAlbum: MusicAlbum | undefined;
 function syncMediaSession(state: MusicPlayerState) {
   if (!("mediaSession" in navigator)) return;
   const track = state.currentTrack;
   const album = albumForTrack(track);
-  navigator.mediaSession.metadata = track
-    ? new MediaMetadata({
-        title: track.title,
-        artist: track.artist || album?.artist || "",
-        album: album?.title || "",
-        artwork: album?.coverUrl ? [{ src: album.coverUrl, sizes: "512x512", type: "image/jpeg" }] : [],
-      })
-    : null;
-  publishMiniCover(album?.coverUrl ?? "");
+  if (track !== mediaTrack || album !== mediaAlbum) {
+    mediaTrack = track;
+    mediaAlbum = album;
+    navigator.mediaSession.metadata = track
+      ? new MediaMetadata({
+          title: track.title,
+          artist: track.artist || album?.artist || "",
+          album: album?.title || "",
+          artwork: album?.coverUrl ? [{ src: album.coverUrl, sizes: "512x512", type: "image/jpeg" }] : [],
+        })
+      : null;
+    publishMiniCover(album?.coverUrl ?? "");
+  }
   navigator.mediaSession.playbackState = state.playing ? "playing" : "paused";
   if (track && state.duration > 0 && Number.isFinite(state.currentTime)) {
     try {
@@ -3768,8 +3788,8 @@ paintScope();
 /** 播放范围变化后重建队列：当前歌曲若不在新范围里，放在队首播完，
  *  否则 setQueue 会直接停掉播放；之后点下一首就只在新范围里挑。 */
 function applyPlayScopeToQueue() {
-  if (lazyLibraryActive && !liteIndexLoaded) {
-    void ensureLiteIndex().then(() => applyPlayScopeToQueue());
+  if (sourceMode === "local" && lazyLibraryActive && !liteIndexLoaded) {
+    void ensureLiteIndex().then(() => { if (liteIndexLoaded) applyPlayScopeToQueue(); });
     return;
   }
   const queue = scopedTracks(library.albums, playScope);
@@ -3844,6 +3864,9 @@ function followPlaybackAlbum(albumId: string) {
 }
 
 player.subscribe((state) => {
+  const previous = playerState;
+  const trackChanged = previous?.currentTrack !== state.currentTrack;
+  const queueChanged = previous?.queue !== state.queue || previous?.shuffle !== state.shuffle;
   playerState = state;
   syncSongTransitionControl();
   const transport = $(".minimal-transport");
@@ -3869,10 +3892,10 @@ player.subscribe((state) => {
     window.clearTimeout(volumeSaveTimer);
     volumeSaveTimer = window.setTimeout(() => save(preferencesKey, preferences), 250);
   }
-  paintVolume();
-  paintShuffle();
-  paintRepeat();
-  paintNowPlaying();
+  if (previous?.volume !== state.volume) paintVolume();
+  if (previous?.shuffle !== state.shuffle) paintShuffle();
+  if (previous?.repeatMode !== state.repeatMode) paintRepeat();
+  if (trackChanged || queueChanged || previous?.playing !== state.playing) paintNowPlaying();
   $("#play-pause").setAttribute("aria-pressed", String(state.playing));
   $("#play-pause").setAttribute(
     "aria-label",
@@ -3886,7 +3909,7 @@ player.subscribe((state) => {
   if (state.transitionWarning && state.transitionWarning !== lastTransitionWarning && !state.error)
     notify(state.transitionWarning);
   lastTransitionWarning = state.transitionWarning || "";
-  updatePlayingRows();
+  if (trackChanged) updatePlayingRows();
   syncAudioOutputUI();
   if (lyricStage?.active && state.currentTrack && state.currentTrack.id !== lyricStageTrackId) {
     lyricStageTrackId = state.currentTrack.id;
@@ -3894,7 +3917,7 @@ player.subscribe((state) => {
   }
   lyricsPane?.updatePlayback(state);
   syncMediaSession(state);
-  if (queueOpen) renderQueue();
+  if (queueOpen && (queueChanged || trackChanged)) renderQueue();
 
   // 只在"真正开始播放"时跟随：暂停、切歌过程中的中间态都不动货架。
   const playingAlbumId = state.playing && state.currentTrack ? state.currentTrack.albumId : "";
@@ -4029,7 +4052,7 @@ function openPanel(next: Panel) {
   };
   const settingsTabs = next === "settings" ? `<nav class="settings-nav" role="tablist" aria-label="设置分类">${([
     ["appearance", "外观", "主题 · 动效 · 画质"],
-    ["playback", "播放", "音量 · 衔接 · 输出"],
+    ["playback", "播放", "迷你播放器 · 音量 · 输出"],
     ["lyrics", "歌词", "来源 · 字体 · 高亮"],
     ["library", "音乐库", "目录 · 排列 · 归类"],
     ["content", "内容资料", "专辑介绍 · 制作信息"],
@@ -4216,7 +4239,7 @@ function renderLibraryPanel() {
   $("#library-settings-content").innerHTML =
     `<section class="panel-section" data-settings-group="library"><h3>文件夹与扫描</h3><label class="field-label" for="music-roots">音乐文件夹<span>每行一个目录</span></label><textarea id="music-roots" rows="3" placeholder="/Users/你的用户名/Music">${esc(library.roots.map((r) => r.path).join("\n"))}</textarea><div class="panel-actions"><button class="primary-button" data-action="scan">保存并扫描</button><button class="text-button" data-action="rescan">重新扫描</button><button class="text-button" data-action="split-folders">自动拆分…</button><button class="text-button" data-action="stop-scan" id="scan-stop" hidden>终止扫描</button><button class="primary-button" data-action="resume-scan" id="scan-resume" hidden>继续扫描</button></div><label class="settings-row"><span>扫描性能<small>解析线程数，越多越快、占用 CPU 越高</small></span><select id="scan-workers" aria-label="扫描性能">${([[1, "省电（1 线程）"], [2, "均衡（2 线程）"], [4, "全力（4 线程）"]] as const)
       .map(([value, label]) => `<option value="${value}" ${(library.scanWorkers ?? 2) === value ? "selected" : ""}>${label}</option>`)
-      .join("")}</select></label><label class="settings-row"><span>启动时自动扫描<small>开启后启动时检查曲库；索引较新或上次扫描未中断时跳过</small></span><input type="checkbox" id="auto-scan-start" ${library.autoScanOnStart ? "checked" : ""}></label><div id="scan-status" class="scan-status" role="status"></div><progress id="scan-progress" class="scan-progress" max="1" value="0" hidden></progress><div id="scan-diagnostics" class="scan-diagnostics"></div><div class="library-metrics"><div><b id="library-album-count">${library.albums.length}</b><span>专辑</span></div><div><b id="library-track-count">${library.albums.reduce((n, a) => n + a.tracks.length, 0)}</b><span>曲目</span></div><div><b id="library-genre-count">${library.genres.filter((g) => library.albums.some((a) => a.genreId === g.id)).length}</b><span>流派</span></div></div><div class="library-display-note"><h4>文件与封面说明</h4><p>根目录下的第一层文件夹作为流派列；流派中最末级文件夹作为专辑，专辑名取自文件夹名。文件夹里只有一首歌也按一张专辑显示；散落在非最末级目录的歌曲逐首显示，优先使用内嵌封面。</p><p>封面按原比例完整显示；缺少封面时使用专辑文字封面。</p>${!library.albums.length ? '<button data-action="demo" class="text-button">查看演示封面</button>' : ""}</div></section>${polishSettingsMarkup()}${libraryArrangementMarkup()}${genreOrderMarkup()}${introductionSectionMarkup()}${creditsSettingsMarkup()}<section class="panel-section" data-settings-group="library"><h3>分类与资料来源</h3><p>整理展示流派、别名和专辑分类，不修改音乐文件的标签。</p><button data-action="edit-genres" class="text-button">编辑流派归并规则</button><details id="musicbrainz-settings" class="settings-disclosure"><summary>MusicBrainz 资料补全</summary><p>使用专辑名和歌手名查询流派与制作人员，结果保存在本机；优先保留已有缓存和手动分类，音乐文件不会上传。</p><button data-action="enrich-library" class="text-button">补充缺失的在线资料</button><div id="online-config"><p>正在读取资料库设置…</p></div></details></section>`;
+      .join("")}</select></label><label class="settings-row"><span>启动时自动扫描<small>开启后启动时检查曲库；索引较新或上次扫描未中断时跳过</small></span><input type="checkbox" id="auto-scan-start" ${library.autoScanOnStart ? "checked" : ""}></label><div id="scan-status" class="scan-status" role="status"></div><progress id="scan-progress" class="scan-progress" max="1" value="0" hidden></progress><div id="scan-diagnostics" class="scan-diagnostics"></div><div class="library-metrics"><div><b id="library-album-count">${library.albums.length}</b><span>专辑</span></div><div><b id="library-track-count">${library.albums.reduce((n, a) => n + a.tracks.length, 0)}</b><span>曲目</span></div><div><b id="library-genre-count">${library.genres.filter((g) => library.albums.some((a) => a.genreId === g.id)).length}</b><span>流派</span></div></div><div class="library-display-note"><h4>文件与封面说明</h4><p>一级文件夹决定流派列。根目录和一级文件夹里的歌每首各占一张卡片，根目录的歌曲单独成列。卡片名优先使用内嵌专辑名，其次是歌名、文件名。从二级目录起，每个文件夹直属的歌曲组成一张同名专辑。</p><p>单曲优先使用内嵌封面，其次是同名图片。文件夹专辑优先使用 cover、folder、front 等封面图，再查找内嵌封面、封面子目录和其他合适图片。缺图时显示文字封面。</p>${!library.albums.length ? '<button data-action="demo" class="text-button">查看演示封面</button>' : ""}</div></section>${polishSettingsMarkup()}${libraryArrangementMarkup()}${genreOrderMarkup()}${introductionSectionMarkup()}${creditsSettingsMarkup()}<section class="panel-section" data-settings-group="library"><h3>分类与资料来源</h3><p>默认按目录分列，支持手动调整专辑分类。歌曲标签和在线资料不会改变分列。</p><button data-action="edit-genres" class="text-button">编辑流派归并规则</button><details id="musicbrainz-settings" class="settings-disclosure"><summary>MusicBrainz 资料补全</summary><p>使用专辑名和歌手名查询流派与制作人员，结果保存在本机；优先保留已有缓存和手动分类，音乐文件不会上传。</p><button data-action="enrich-library" class="text-button">补充缺失的在线资料</button><div id="online-config"><p>正在读取资料库设置…</p></div></details></section>`;
   introductionExchange = mountIntroductionExchange($("#introduction-ai"), {
     request,
     context: () => ({
@@ -4639,8 +4662,8 @@ function renderSearchResults(animate = true, quiet = false) {
     .toLocaleLowerCase();
   let html = "";
   if (searchMode === "playlist") {
-    if (lazyLibraryActive && !liteIndexLoaded && (playlistCache.length > 0 || activePlaylistId)) {
-      void ensureLiteIndex().then(() => { if (searchMode === "playlist") renderSearchResults(false, quiet); });
+    if (sourceMode === "local" && lazyLibraryActive && !liteIndexLoaded && (playlistCache.length > 0 || activePlaylistId)) {
+      void ensureLiteIndex().then(() => { if (liteIndexLoaded && searchMode === "playlist") renderSearchResults(false, quiet); });
       commitSearchResults('<div class="no-results">正在加载曲目索引…</div>', animate, quiet);
       return;
     }
@@ -4653,8 +4676,8 @@ function renderSearchResults(animate = true, quiet = false) {
       html = playlistListMarkup(playlistCache);
     }
   } else if (searchMode === "song") {
-    if (lazyLibraryActive && !liteIndexLoaded) {
-      void ensureLiteIndex().then(() => { if (searchMode === "song") renderSearchResults(false, quiet); });
+    if (sourceMode === "local" && lazyLibraryActive && !liteIndexLoaded) {
+      void ensureLiteIndex().then(() => { if (liteIndexLoaded && searchMode === "song") renderSearchResults(false, quiet); });
       commitSearchResults('<div class="no-results">正在加载曲目索引…</div>', animate, quiet);
       return;
     }
@@ -5004,7 +5027,9 @@ function renderDisplaySettings() {
     ${lyricsSettingsMarkup()}
     ${qualityMarkup(renderQuality, true)}
     <section class="panel-section" data-settings-group="appearance"><h3>显示与动画</h3><label class="settings-row"><span>所有比例使用歌手网格<small>开启后所有窗口均使用歌手网格；关闭时仅竖屏使用</small></span><input type="checkbox" id="artist-grid-all-ratios" aria-label="所有比例使用歌手网格" ${preferences.artistGridAllRatios ? "checked" : ""}></label><label class="settings-row"><span>减少动态效果<small>简化镜头、文字与页签动画</small></span><input type="checkbox" id="reduced-motion" ${preferences.reduced ? "checked" : ""}></label><label class="settings-row"><span>界面动效速度<small>同步调整专辑、镜头、文字和光带；不改变歌曲播放速度</small></span><select id="motion-speed" aria-label="界面动效速度">${[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3].map(speed => `<option value="${speed}" ${preferences.motionSpeed === speed ? "selected" : ""}>${speed}×</option>`).join("")}${![0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3].includes(preferences.motionSpeed) ? `<option value="${preferences.motionSpeed}" selected>${preferences.motionSpeed}×</option>` : ""}</select></label><label class="settings-row"><span>最大帧率<small>限制场景重绘频率，不跟随显示器刷新率</small></span><select id="fps-limit" aria-label="最大帧率">${([60, 120, 144] as const).map(fps => `<option value="${fps}" ${preferences.fpsLimit === fps ? "selected" : ""}>${fps} Hz</option>`).join("")}</select></label><button class="text-button" data-action="fullscreen">切换全屏</button><button class="text-button" data-action="replay-boot">重播开场</button></section>
-    <section class="panel-section" data-settings-group="playback"><h3>播放与声音</h3><label class="settings-row"><span>歌曲音量</span><input type="range" id="volume" aria-label="歌曲音量" min="0" max="100" value="${Math.round(preferences.volume * 100)}"><output id="volume-value" class="settings-volume-value">${Math.round(preferences.volume * 100)}%</output></label><label class="settings-row"><span>歌曲衔接<small>选择切换歌曲时的音量过渡</small></span><select id="song-fade-setting" aria-label="歌曲衔接方式"><option value="fade-out" ${preferences.songTransition === "fade-out" ? "selected" : ""}>淡出但不淡入</option><option value="fade-in-out" ${preferences.songTransition === "fade-in-out" ? "selected" : ""}>淡入淡出</option><option value="gapless" ${preferences.songTransition === "gapless" ? "selected" : ""}>无缝播放</option></select></label><label class="settings-row"><span>右上歌曲衔接按钮<small>显示当前模式，点击切换淡入淡出与无缝播放</small></span><input type="checkbox" id="show-song-transition-control" ${preferences.showSongTransitionControl ? "checked" : ""}></label><label class="settings-row"><span>界面音效<small>玻璃卡片与终端操作</small></span><input type="checkbox" id="sound-setting" ${preferences.sound ? "checked" : ""}></label><label class="settings-row"><span>音效音量</span><input type="range" id="sound-volume" aria-label="音效音量" min="0" max="100" value="${Math.round(preferences.soundVolume * 100)}"><output id="sound-volume-value" class="settings-volume-value">${Math.round(preferences.soundVolume * 100)}%</output></label><label class="settings-row"><span>氛围音乐<small>专辑开始前淡出，停止后淡入</small></span><input type="checkbox" id="bgm-setting" ${preferences.bgm ? "checked" : ""}></label><label class="settings-row"><span>氛围音乐音量</span><input type="range" id="bgm-volume" aria-label="氛围音乐音量" min="0" max="100" value="${Math.round(preferences.bgmVolume * 100)}"><output id="bgm-volume-value" class="settings-volume-value">${Math.round(preferences.bgmVolume * 100)}%</output></label><button class="text-button" data-action="sound-preview">试听界面音效</button><p>界面音效与氛围音乐通过浏览器播放，可分别调节音量。</p></section>
+    <section class="panel-section" data-settings-group="playback"><h3>播放与声音</h3>
+      <label class="settings-row"><span>迷你播放器<small>在桌面右下角显示播放控件。关闭后同时隐藏侧边条，不影响播放。</small></span><input type="checkbox" id="mini-player-enabled" aria-label="迷你播放器" ${preferences.miniPlayerEnabled ? "checked" : ""}></label>
+      <label class="settings-row"><span>歌曲音量</span><input type="range" id="volume" aria-label="歌曲音量" min="0" max="100" value="${Math.round(preferences.volume * 100)}"><output id="volume-value" class="settings-volume-value">${Math.round(preferences.volume * 100)}%</output></label><label class="settings-row"><span>歌曲衔接<small>选择切换歌曲时的音量过渡</small></span><select id="song-fade-setting" aria-label="歌曲衔接方式"><option value="fade-out" ${preferences.songTransition === "fade-out" ? "selected" : ""}>淡出但不淡入</option><option value="fade-in-out" ${preferences.songTransition === "fade-in-out" ? "selected" : ""}>淡入淡出</option><option value="gapless" ${preferences.songTransition === "gapless" ? "selected" : ""}>无缝播放</option></select></label><label class="settings-row"><span>右上歌曲衔接按钮<small>显示当前模式，点击切换淡入淡出与无缝播放</small></span><input type="checkbox" id="show-song-transition-control" ${preferences.showSongTransitionControl ? "checked" : ""}></label><label class="settings-row"><span>界面音效<small>玻璃卡片与终端操作</small></span><input type="checkbox" id="sound-setting" ${preferences.sound ? "checked" : ""}></label><label class="settings-row"><span>音效音量</span><input type="range" id="sound-volume" aria-label="音效音量" min="0" max="100" value="${Math.round(preferences.soundVolume * 100)}"><output id="sound-volume-value" class="settings-volume-value">${Math.round(preferences.soundVolume * 100)}%</output></label><label class="settings-row"><span>氛围音乐<small>专辑开始前淡出，停止后淡入</small></span><input type="checkbox" id="bgm-setting" ${preferences.bgm ? "checked" : ""}></label><label class="settings-row"><span>氛围音乐音量</span><input type="range" id="bgm-volume" aria-label="氛围音乐音量" min="0" max="100" value="${Math.round(preferences.bgmVolume * 100)}"><output id="bgm-volume-value" class="settings-volume-value">${Math.round(preferences.bgmVolume * 100)}%</output></label><button class="text-button" data-action="sound-preview">试听界面音效</button><p>界面音效与氛围音乐通过浏览器播放，可分别调节音量。</p></section>
     ${audioOutputMarkup()}
     <details class="panel-section" data-settings-group="about"><summary>关于</summary><p>Rhine Music Windows · V${appVersion}</p><p>Windows 独立衍生版，基于 <a href="https://github.com/RonaldDeng/Rhine-Music-Demo" target="_blank" rel="noopener">RonaldDeng / Rhine-Music-Demo V0.6.1 ↗</a> 与 <a href="https://github.com/LBEILC/RhineLabUI" target="_blank" rel="noopener">LBEILC / RhineLabUI ↗</a>。</p><p>维护：<a href="https://github.com/GR2233" target="_blank" rel="noopener">GR2233 ↗</a> · <a href="https://github.com/GR2233/Rhine-Music-Windows" target="_blank" rel="noopener">项目主页 ↗</a> · <a href="https://github.com/GR2233/Rhine-Music-Windows/issues" target="_blank" rel="noopener">问题反馈 ↗</a></p><p><a href="/licenses/project-mit.txt" target="_blank" rel="noopener">代码 MIT 许可 ↗</a> · <a href="/licenses/project-notice.md" target="_blank" rel="noopener">版权与资源说明 ↗</a> · <a href="https://github.com/GR2233/Rhine-Music-Windows/blob/main/docs/LYRICS.md" target="_blank" rel="noopener">在线歌词来源与许可 ↗</a></p><p>代码采用 MIT 许可；图像、字体、模型、声音及《明日方舟》相关素材的权利归各自权利人，不随 MIT 授权。</p><a href="/?original=1&scene=archive" target="_blank" rel="noopener">打开原版档案界面 ↗</a><p><a href="/fonts/MiSans-license.pdf" target="_blank" rel="noopener">MiSans 字体许可 ↗</a></p></details>`;
   updateQuality();
@@ -5041,7 +5066,7 @@ async function editGenres() {
   try {
     const rules = await request<GenreRules>("/api/genre-rules");
     if (!body.isConnected || panel !== "settings") return;
-    body.innerHTML = `<h3>流派归并规则</h3><p class="panel-intro">编辑流派、别名和专辑分类。保存后更新本地索引，不修改音乐文件标签。</p><label class="field-label" for="genre-json">本地流派规则</label><textarea id="genre-json" class="json-editor" spellcheck="false">${esc(JSON.stringify(rules, null, 2))}</textarea><div class="panel-actions"><button data-action="save-genres" class="primary-button">保存并应用</button><button data-action="library-settings-back" class="text-button">返回音乐库设置</button></div><p id="genre-error" role="alert"></p>`;
+    body.innerHTML = `<h3>流派归并规则</h3><p class="panel-intro">目录名决定默认流派列，别名不会合并目录。可用 albumOverrides 手动指定专辑所属列，不修改音乐文件。</p><label class="field-label" for="genre-json">本地流派规则</label><textarea id="genre-json" class="json-editor" spellcheck="false">${esc(JSON.stringify(rules, null, 2))}</textarea><div class="panel-actions"><button data-action="save-genres" class="primary-button">保存并应用</button><button data-action="library-settings-back" class="text-button">返回音乐库设置</button></div><p id="genre-error" role="alert"></p>`;
     if (settingsPage === "library") showGenreEditor(true);
   } catch (error) { notify((error as Error).message); }
   finally { body.setAttribute("aria-busy", "false"); }
@@ -5194,10 +5219,12 @@ async function scan(saveRoots = false) {
           .map((s) => s.trim())
           .filter(Boolean)
       : undefined;
-    const next = await request<MusicLibrary>("/api/library/scan", roots ? { roots } : {});
-    ++libraryStateVersion; // Discard polls started before this accepted scan.
+    const state = await request<MusicLibraryState>("/api/library/scan?view=state", roots ? { roots } : {});
+    ++libraryStateVersion;
     notify("开始扫描音乐库，已有专辑可以继续浏览。");
-    await receiveLibrary(next);
+    library.scan = state.scan;
+    updateStatus();
+    updateScanStatus();
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => void loadLibrary(), 600);
   } catch (error) {
@@ -5297,7 +5324,7 @@ async function queryCredits(one = false, force = false) {
 /** 手动播放不受播放范围限制：范围外的歌排到队首先播完，之后自动切歌回到范围内。
  *  播放范围只约束"自动切下一首"，不该拦下用户主动点的那一首。 */
 function playbackQueueFor(track: MusicTrack | undefined, albumTracks: readonly MusicTrack[]): MusicTrack[] {
-  if (lazyLibraryActive && !liteIndexLoaded) {
+  if (sourceMode === "local" && lazyLibraryActive && !liteIndexLoaded) {
     void ensureLiteIndex();
     return track ? [track, ...albumTracks] : [...albumTracks];
   }
@@ -5432,10 +5459,9 @@ function playAlbum(id?: string) {
 function playLyricsTrack(id: string) {
   // A continuously followed lyric may belong to another album than the one
   // left open for browsing. Resume its own queue without moving that selection.
-  const album = library.albums.find(item => item.tracks.some(track => track.id === id));
-  if (album && !album.offline) {
-    const track = album.tracks.find((item) => item.id === id);
-    void player.play(id, playbackQueueFor(track, album.tracks));
+  const found = lookupTrack(id);
+  if (found && !found.album.offline) {
+    void player.play(id, playbackQueueFor(found.track, found.album.tracks));
   }
 }
 
@@ -5519,6 +5545,19 @@ document.addEventListener("click", (e) => {
   }
   if (target.dataset.action === "lyric-stage") {
     openLyricStage();
+    return;
+  }
+  if (target.dataset.action === "copy-folder") {
+    const path = target.closest(".album-location")?.querySelector<HTMLElement>(".album-location-path");
+    if (!path?.textContent) return;
+    const selectPath = () => {
+      if (!path.isConnected) return;
+      window.getSelection()?.selectAllChildren(path);
+      notify("已选中路径，请按 Ctrl+C 复制");
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(path.textContent).then(() => notify("已复制本地路径"), selectPath);
+    } else selectPath();
     return;
   }
   if (target.dataset.action === "edit-album") {
@@ -6052,6 +6091,11 @@ document.addEventListener("change", (e) => {
     el.value = mode;
     applySongTransition(mode);
   }
+  if (el.id === "mini-player-enabled") {
+    preferences.miniPlayerEnabled = el.checked;
+    savePrefs();
+    syncMiniPreference();
+  }
   if (el.id === "show-song-transition-control") {
     preferences.showSongTransitionControl = el.checked;
     syncSongTransitionControl();
@@ -6265,6 +6309,8 @@ document.addEventListener("keydown", (e) => {
 
 // ---- 桌面桥：托盘与迷你播放器（页面始终是播放的所有者） ----
 let desktopStateTimer: number | undefined;
+let desktopEvents: EventSource | undefined;
+let lastDesktopState = "";
 let desktopPublishAt = 0;
 
 function publishDesktopState(force = false) {
@@ -6290,13 +6336,20 @@ function publishDesktopState(force = false) {
     lyricSource: preferences.lyricSource,
     lyricProviders: preferences.lyricProviders,
   };
+  const json = JSON.stringify(payload);
+  if (json === lastDesktopState) return;
+  lastDesktopState = json;
+  const bridge = (window as unknown as { chrome?: { webview?: { postMessage(message: string): void } } }).chrome?.webview;
+  try { bridge?.postMessage("state:" + json); } catch { /* HTTP fallback below */ }
   void fetch("/api/desktop/state", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  }).catch(() => {});
-  window.clearTimeout(desktopStateTimer);
-  desktopStateTimer = window.setTimeout(() => publishDesktopState(true), 1000);
+    body: json,
+  }).then((response) => {
+    if (!response.ok && lastDesktopState === json) lastDesktopState = "";
+  }).catch(() => {
+    if (lastDesktopState === json) lastDesktopState = "";
+  });
 }
 
 let prefetchedLyricsFor = "";
@@ -6309,7 +6362,8 @@ function prefetchUpcomingLyrics() {
   if (remaining <= 0 || remaining > 20) return;
   const queue = state.queue ?? [];
   if (!queue.length) return;
-  const index = queue.findIndex((entry) => entry.id === track.id);
+  const index = state.currentIndex;
+  if (index < 0) return;
   const next = queue[(index + 1) % queue.length];
   if (!next || next.id === track.id || prefetchedLyricsFor === next.id) return;
   prefetchedLyricsFor = next.id;
@@ -6319,6 +6373,11 @@ function prefetchUpcomingLyrics() {
 function startDesktopBridge() {
   try {
     const source = new EventSource("/api/desktop/events");
+    desktopEvents = source;
+    source.addEventListener("open", () => {
+      lastDesktopState = "";
+      publishDesktopState(true);
+    });
     source.addEventListener("message", (event) => {
       let payload: { command?: { action?: string; value?: number } };
       try {
@@ -6366,8 +6425,7 @@ function startDesktopBridge() {
       // EventSource reconnects on its own; nothing to do here.
     });
     player.subscribe(() => { publishDesktopState(); prefetchUpcomingLyrics(); });
-    window.setInterval(() => publishDesktopState(), 1000);
-    publishDesktopState(true);
+    desktopStateTimer = window.setInterval(() => publishDesktopState(), 1000);
   } catch {
     // A missing bridge must never break playback.
   }
@@ -6452,7 +6510,6 @@ function frame(ms: number) {
   // 否则叠一层歌词会让整机 GPU 忙不过来，切句就会卡一下。
   if (lyricStage?.active) {
     resetFrameTiming();
-    frameHandle = requestAnimationFrame(frame);
     return;
   }
   const interval = 1000 / Math.max(1, targetFps);
@@ -6538,6 +6595,8 @@ function disposePage() {
   frameDisposed = true;
   suspendPage();
   clearTimeout(toastTimer);
+  clearInterval(desktopStateTimer);
+  desktopEvents?.close();
   stopCssMotion();
   stopLyricsSettings();
   detailViewTransition.cancel();
@@ -6643,4 +6702,6 @@ async function start() {
       `<strong>三维资源未能加载</strong><small>${esc((error as Error).message)}</small><button data-action="library">检查音乐库</button>`;
   }
 }
+syncMiniPreference();
+startDesktopBridge();
 void start();

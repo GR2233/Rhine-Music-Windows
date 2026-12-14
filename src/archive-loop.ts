@@ -43,14 +43,14 @@ export function selectionCell(
 ): ArchiveCell {
   if (navigation && "cell" in navigation) return { ...navigation.cell };
   const next = fileLocation(index);
+  // A wheel frame can span several rows. Pick the requested album's copy
+  // nearest the intended destination, even if a previous handoff left the
+  // physical rail behind the logical cursor. Preserve full wraps on short lists.
   const row = nearestOccurrence(
     next.row,
-    current.row,
+    current.row + (navigation?.axis === "row" ? navigation.direction : 0),
     columnFiles(next.lane).length,
   );
-  if (navigation?.axis === "row") {
-    return { lane: current.lane, row: current.row + navigation.direction };
-  }
   return {
     lane:
       navigation?.axis === "lane"

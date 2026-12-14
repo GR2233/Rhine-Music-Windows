@@ -2,7 +2,7 @@
 
 ## 当前版本
 
-- V0.7.0 是本仓库的 Windows 独立衍生版，基于 RonaldDeng / Rhine-Music-Demo V0.6.1；上游版本、署名和 MIT 许可保留。
+- V0.7.1 是本仓库的 Windows 独立衍生版，基于 RonaldDeng / Rhine-Music-Demo V0.6.1；上游版本、署名和 MIT 许可保留。
 - 本衍生版由 GR2233 维护，增加 Windows WebView2 外壳、便携版构建、QQ 音乐／网易云音乐在线音源和账号管理；不代表上游作者参与或提供支持。
 - 保留晨雾／月影、三维专辑架、歌词、缩略图总览和确认后的默认布局；不要将本地试调参数恢复到产品中。
 - 当前设计以 DESIGN.md 与生产源码为准；歌词接口和权利边界见 docs/LYRICS.md，素材与许可见 NOTICE.md。

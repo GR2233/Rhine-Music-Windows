@@ -611,7 +611,7 @@ export async function createMusicServer({
       if (route === '/api/library' && get) {
         // A user or Codex can edit genre-rules.json while the player is running.
         await store.reloadRules()
-        return json(response, 200, store.snapshot())
+        return json(response, 200, store.snapshot(false, url.searchParams.get('since')))
       }
       const lyricRoute = /^\/api\/lyrics\/([a-zA-Z0-9-]+)$/.exec(route)
       if (lyricRoute && (request.method === 'GET' || request.method === 'POST')) {
@@ -621,9 +621,7 @@ export async function createMusicServer({
           if (value.online !== true || Object.keys(value).some(key => key !== 'online')) return json(response, 400, { error: '重新查找仅接受 { online: true } 请求' })
         }
         const trackId = lyricRoute[1]
-        const album = store.snapshot().albums.find(item => item.tracks.some(track => track.id === trackId))
-        const track = album?.tracks.find(item => item.id === trackId)
-        const descriptor = store.trackFile(trackId)
+        const { album, track, descriptor } = store.lyricContext(trackId)
         const lyricMode = new URL(request.url, 'http://127.0.0.1').searchParams.get('mode')
         const preferQQ = lyricMode === 'qq'
         const preferNetease = lyricMode === 'netease'
@@ -808,10 +806,10 @@ export async function createMusicServer({
       if (route === '/api/library/scan' && request.method === 'POST') {
         const value = await bodyJson(request)
         store.assertNoIntroductionImport()
-        if (store.scanPromise) return json(response, 202, store.snapshot())
         const roots = value.roots === undefined ? undefined : safeRootList(value.roots)
-        void store.scan({ roots }).catch(() => {})
-        return json(response, 202, store.snapshot())
+        const stateOnly = url.searchParams.get('view') === 'state'
+        void store.scan({ roots, stateOnly: true }).catch(() => {})
+        return json(response, 202, stateOnly ? store.state() : store.snapshot())
       }
       if (route === '/api/genre-rules' && get) {
         await store.reloadRules()
@@ -885,9 +883,10 @@ export async function createMusicServer({
         }
         if (Object.keys(entry).length) meta[albumId] = entry
         else delete meta[albumId]
-        store.albumMeta = meta
         await writeJsonAtomic(path.join(store.dataDir, 'album-meta.json'), meta)
-        return json(response, 200, { ok: true, album: store.snapshot().albums.find((album) => album.id === albumId) ?? null })
+        store.albumMeta = meta
+        store.onChange()
+        return json(response, 200, { ok: true, album: store.albumDetail(albumId) })
       }
       if (route === '/api/library/credits' && request.method === 'POST') {
         const value = await bodyJson(request)
@@ -904,7 +903,7 @@ export async function createMusicServer({
       if (route === '/api/library/track-index' && get) {
         const offset = Number(url.searchParams.get('offset') ?? 0)
         const limit = Number(url.searchParams.get('limit') ?? 20000)
-        return json(response, 200, store.trackIndexPage(offset, limit))
+        return json(response, 200, { ...store.trackIndexPage(offset, limit), revision: store.revision, sessionId: store.sessionId })
       }
       if (route === '/api/library/search' && get) {
         const query = url.searchParams.get('q') ?? ''
@@ -956,7 +955,7 @@ export async function createMusicServer({
   server.requestTimeout = 30_000
   if (autoScan) server.once('listening', () => {
     if (!store.shouldAutoScan()) { console.log('曲库索引仍然新鲜，跳过启动扫描'); return }
-    void store.scan().catch(() => {})
+    void store.scan({ stateOnly: true }).catch(() => {})
   })
   return { server, store, decoder, output }
 }

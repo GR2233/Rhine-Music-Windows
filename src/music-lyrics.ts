@@ -116,18 +116,23 @@ export function cachedLyrics(trackId: string): MusicLyricsResult | undefined {
 }
 
 export function rememberLyrics(result: MusicLyricsResult): void {
-  if (result?.trackId) lyricCache.set(result.trackId, { result, at: Date.now() });
+  if (!result?.trackId) return;
+  if (result.status === "error" || result.status === "not-found") {
+    lyricCache.delete(result.trackId);
+    return;
+  }
+  lyricCache.set(result.trackId, { result, at: Date.now() });
 }
 
-/** 预取：只读一次接口，服务器会顺手在后台补在线版本并缓存。 */
+/** 仅预取可用歌词，失败重试间隔由服务端控制。 */
 export async function prefetchLyrics(trackId: string): Promise<void> {
-  if (!trackId || lyricCache.has(trackId) || prefetching.has(trackId)) return;
+  if (!trackId || cachedLyrics(trackId) || prefetching.has(trackId)) return;
   prefetching.add(trackId);
   try {
     const response = await fetch(`/api/lyrics/${encodeURIComponent(trackId)}${lyricSourceQuery()}`);
     if (!response.ok) return;
     const result = (await response.json()) as MusicLyricsResult;
-    if (result?.trackId === trackId) lyricCache.set(trackId, { result, at: Date.now() });
+    if (result?.trackId === trackId) rememberLyrics(result);
   } catch {
     // 预取失败不影响正常流程
   } finally {
@@ -357,8 +362,7 @@ export class MusicLyricsPane {
     if (!this.selected) { this.showMessage("这张专辑还没有曲目"); return; }
     this.cancelScroll(); clearTimeout(this.followTimer); this.autoFollow = true; this.recover.hidden = true;
     const operation = ++this.operation, trackId = this.selected.id;
-    this.request?.abort(); this.request = new AbortController();
-    const controller = this.request, timeout = setTimeout(() => controller.abort(), 30000);
+    this.request?.abort(); this.request = undefined;
     const cached = !refresh ? cachedLyrics(trackId) : undefined;
     if (cached) {
       // 已经预取过：直接渲染，避免切歌时先闪一下「正在查找歌词」
@@ -366,6 +370,9 @@ export class MusicLyricsPane {
       this.root.removeAttribute("aria-busy");
       return;
     }
+    const controller = new AbortController();
+    this.request = controller;
+    const timeout = setTimeout(() => controller.abort(), 30000);
     this.root.setAttribute("aria-busy", "true");
     this.showMessage("正在查找歌词…");
     this.result = undefined; this.activeLine = -2; this.lines = [];

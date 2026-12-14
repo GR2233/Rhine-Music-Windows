@@ -35,47 +35,34 @@ portable-app
 
 建议另做一张 1280×640 的深色专辑墙截图，文字只保留 `RHINE MUSIC WINDOWS`。不要使用包含第三方专辑封面、艺人照片或私人曲库的截图。
 
-## Release V0.7.0
+## Release V0.7.1
 
 **标题**
 
 ```text
-Rhine Music Windows V0.7.0
+Rhine Music Windows V0.7.1
 ```
 
 **说明**
 
 ```markdown
-首个 Windows 独立发行版，基于 RonaldDeng / Rhine-Music-Demo V0.6.1。
+本次更新改进本地曲库索引、封面切换、音源入口和 Windows 迷你播放器。
 
-### 新增
-
-- Windows WebView2 外壳与便携版启动器
-- 本地曲库扫描、三维专辑架、详情页、歌词和播放队列
-- QQ 音乐与网易云音乐在线音源
-- 多账号管理、切换与退出登录清理
-- 网易云模式只载入自己创建的歌单
-- 大曲库文件位置索引、播放尺缓存和封面快速层
-
-### 说明
-
-- 仅提供 Windows 10/11 x64 便携版；需要 WebView2 运行时。
-- 在线音源使用非官方接口，版权、接口和会员限制可能变化。
-- 图像、字体、模型、声音及《明日方舟》相关素材不随 MIT 授权，详见 NOTICE.md。
-- 本项目为独立爱好者工程，与《明日方舟》官方、LBEILC 或 RonaldDeng 没有隶属或授权合作关系。
+- 根目录与一级文件夹的歌曲独立成卡，二级及更深目录按文件夹索引。
+- 修复快速滚动后的专辑封面错位。
+- 左上角新增音源切换按钮，专辑资料支持复制本地路径。
+- 迷你播放器支持点击或拖动调整进度，可在「设置 → 播放」中关闭。
+- 更新器支持校验和回滚 Node 运行环境，升级时保留曲库、账号、歌单和设置。
 
 完整变更见 CHANGELOG.md。
 ```
 
-## 首次发布步骤
+## 发布步骤
 
-当前目录还没有 Git 仓库，也没有 GitHub 登录凭据。推荐用 GitHub Desktop 或本机 Git 发布：
-
-1. 在 GitHub 新建 **Public** 仓库 `Rhine-Music-Windows`，不要勾选自动生成 README、LICENSE 或 .gitignore。
-2. 在 `源码\Rhine-Music-Demo-main` 初始化 Git，确认 `.gitignore` 已排除 `node_modules`、`dist`、`music-data*`、日志和个人配置。
-3. 提交并推送到 `https://github.com/GR2233/Rhine-Music-Windows.git`。
-4. 新建标签 `v0.7.0` 和 Release，上传 Windows 便携版压缩包；压缩包内不要包含 `data`、账号令牌、日志或个人曲库。
-5. 在仓库 About 填入上面的描述和 Topics，上传社交预览图。
+1. 在 `Rhine-Music-Windows` 仓库根目录检查待提交内容，确认已排除 `node_modules`、`dist`、`music-data*`、日志和个人配置。
+2. 将审核后的源码提交并推送到 `https://github.com/GR2233/Rhine-Music-Windows.git`。
+3. 新建标签 `v0.7.1` 和 Release，上传 `RhineMusic-0.7.1-win-x64.zip`；压缩包内不要包含 `data`、账号令牌、日志或个人曲库。
+4. 在仓库 About 填入上面的描述和 Topics，上传社交预览图。
 
 不要用网页拖拽整个含 `node_modules` 的目录；只上传源码和必要素材。发布前先执行：
 
