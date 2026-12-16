@@ -71,7 +71,7 @@ function fixture({ dirtyTiles = 432, compileGate, coverGate, music = true, loade
   };
   const instance = {
     disposed: false, loaded, model, scene, camera, covers: coverState,
-    container: { dataset: {} }, labelTexture: label, outgoing: [{ group: model }],
+    container: { dataset: {} }, labelTexture: label, outgoingPool: [], outgoing: [{ group: model }],
     light: { shadow: { dispose: () => calls.push("shadow.dispose") } },
     renderer: {
       async compileAsync(actualScene, actualCamera) {

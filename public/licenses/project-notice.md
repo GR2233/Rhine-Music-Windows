@@ -7,12 +7,12 @@
 | 范围 | 署名与来源 |
 | --- | --- |
 | 音乐播放器适配及后续修改 | **Copyright (c) 2026 RonaldDeng**。包括本地曲库与播放服务、音乐专辑模型适配、音乐界面、导航、相机交互、文字效果、响应式及版本维护中由本项目新增或修改的部分；不主张对未修改的上游代码或第三方素材享有原创权利。 |
-| Windows 适配及后续修改 | **Copyright (c) 2026 GR2233**。包括 Windows WebView2 外壳、便携版构建与更新、QQ 音乐与网易云音乐在线音源、账号管理、Windows 文件与音频适配，以及本衍生版新增或修改的其他部分；不主张对上游代码或第三方素材享有原创权利。 |
+| Windows 适配及后续修改 | **Copyright (c) 2026 SkadiGu**。包括 Windows WebView2 外壳、便携版构建与更新、QQ 音乐与网易云音乐在线音源、账号管理、Windows 文件与音频适配，以及本衍生版新增或修改的其他部分；不主张对上游代码或第三方素材享有原创权利。 |
 | 原版 RhineLabUI | **Copyright (c) 2026 LBEILC**。[原仓库](https://github.com/LBEILC/RhineLabUI)，初始基于提交 [`5abab02367465d9189f4ae65bcb6f17fdb5938f7`](https://github.com/LBEILC/RhineLabUI/tree/5abab02367465d9189f4ae65bcb6f17fdb5938f7)。保留其三维档案界面、渲染与动效基础、建模脚本、资料说明和 Git 历史。 |
 
 ## Windows 衍生版本
 
-本仓库是 [RonaldDeng / Rhine-Music-Demo](https://github.com/RonaldDeng/Rhine-Music-Demo) V0.6.1 的独立 Windows 衍生版，由 [GR2233](https://github.com/GR2233) 维护。它增加了 Windows WebView2 外壳、便携版构建、QQ 音乐与网易云音乐在线音源及账号管理等功能，不是 RonaldDeng 维护的 macOS 主线，也不代表上游作者参与、认可或提供支持。上游版本与署名继续保留。
+本仓库是 [RonaldDeng / Rhine-Music-Demo](https://github.com/RonaldDeng/Rhine-Music-Demo) V0.6.1 的独立 Windows 衍生版，由 [SkadiGu](https://github.com/SkadiGu) 维护。它增加了 Windows WebView2 外壳、便携版构建、QQ 音乐与网易云音乐在线音源及账号管理等功能，不是 RonaldDeng 维护的 macOS 主线，也不代表上游作者参与、认可或提供支持。上游版本与署名继续保留。
 
 有权授权的程序代码、建模脚本和技术文档沿用 [MIT License](LICENSE)，保留以上署名。分发代码或其重要部分时须一并保留版权声明及完整许可证；适配者的署名不取代上游署名。MIT 允许使用、修改及商业分发，软件按原样提供；本说明不在 MIT 上另加用途限制。具体以许可证原文为准，参见 [MIT 许可说明](https://choosealicense.com/licenses/mit/)。
 
@@ -40,6 +40,7 @@
 | Three.js | three.js authors，MIT | [three.txt](public/licenses/three.txt) |
 | Rolling Number | Kit Langton，MIT | [rolling-number.txt](public/licenses/rolling-number.txt) |
 | music-metadata | Borewit，MIT | [music-metadata.txt](public/licenses/music-metadata.txt) |
+| Undici | Matteo Collina 与 Undici 贡献者，MIT | [undici.txt](public/licenses/undici.txt) |
 | OpenCC-JS | nk2028，MIT；所用 OpenCC 字典数据另受 Apache-2.0 约束 | [MIT](public/licenses/opencc-js.txt)、[第三方说明](public/licenses/opencc-js-third-party.md)、[Apache-2.0](public/licenses/apache-2.0.txt) |
 
 这些文本保留依赖包原文。完整版本树见 `package-lock.json`；其他构建工具和间接依赖按安装包各自的 LICENSE / NOTICE 使用，不被本项目重新授权。

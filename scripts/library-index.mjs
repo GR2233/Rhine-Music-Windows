@@ -54,11 +54,19 @@ export class LibraryIndex extends TrackPages {
       this.byTrack = new Map()
       for (const album of this.albums) {
         for (const track of album.tracks ?? []) {
-          if (!this.byTrack.has(track.id)) this.byTrack.set(track.id, { album, track })
+          // The track already carries the album ID. Avoid retaining a second
+          // wrapper per track (hundreds of thousands on large libraries).
+          if (this.byTrack.has(track.id)) continue
+          this.byTrack.set(track.id,track)
+          if (this.byAlbum.get(track.albumId) !== album) {
+            this.legacyOwners ??= new Map()
+            this.legacyOwners.set(track.id,album)
+          }
         }
       }
     }
-    return this.byTrack.get(id)
+    const track = this.byTrack.get(id)
+    if (track) return {track,album:this.legacyOwners?.get(id) ?? this.byAlbum.get(track.albumId)}
   }
 
   column(id, rules, revision, resolveGenre) {

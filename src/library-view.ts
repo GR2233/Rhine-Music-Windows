@@ -40,17 +40,18 @@ export function findTrack(albums: MusicAlbum[], id: string) {
 export async function readLibrary(
   request: <T>(url: string) => Promise<T>,
   base?: MusicLibrary,
+  endpoint = "/api/library",
 ): Promise<MusicLibrary> {
   const since = base?.sessionId && base.revision !== undefined
     ? "?since=" + encodeURIComponent(base.sessionId + "/" + base.revision) : "";
-  const next = await request<MusicLibrary & { albumOrder?: string[] }>("/api/library" + since);
+  const next = await request<MusicLibrary & { albumOrder?: string[] }>(endpoint + since);
   if (!next.albumOrder || !base) return next;
   const previous = albumIndex(base.albums);
   const changes = albumIndex(next.albums);
   const albums: MusicAlbum[] = [];
   for (const id of next.albumOrder) {
     const album = changes.get(id) ?? previous.get(id);
-    if (!album) return request<MusicLibrary>("/api/library");
+    if (!album) return request<MusicLibrary>(endpoint);
     albums.push(album);
   }
   delete next.albumOrder;

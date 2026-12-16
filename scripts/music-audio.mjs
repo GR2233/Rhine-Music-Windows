@@ -22,6 +22,7 @@ export async function findExecutable(name, override) {
   }
   for (const candidate of [...(override ? [override] : []), `/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, `/usr/bin/${name}`, ...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, name))]) {
     if (override && candidate === override && !path.isAbsolute(candidate)) throw failure(`${name} 路径必须是绝对路径`)
+    if (process.platform === 'win32' && path.win32.parse(candidate).root.length > 1 && await exists(candidate + '.exe')) return candidate + '.exe'
     if (await exists(candidate)) return candidate
   }
   return null
@@ -200,14 +201,23 @@ export class AudioDecoder {
 }
 
 export class NativeAudioOutput {
-  constructor({ dataDir, decoder, trackFile }) {
+  constructor({ dataDir, decoder, trackFile, windowsBinary, onlineSource }) {
+    this.windowsBinary = windowsBinary
+    this.onlineSource = onlineSource
     this.dataDir = dataDir; this.decoder = decoder; this.trackFile = trackFile
     this.pending = new Map(); this.serial = 0; this.operation = 0; this.deviceId = 'default'; this.desiredVolume = 0.7; this.disposed = false
     this.transitionSettings = {}
     this.nextOperation = 0
+    this.openings = new Map()
+    this.openSerial = 0
   }
   async init() {
     if (!this.ready) this.ready = (async () => {
+      if (this.windowsBinary) {
+        if (!await exists(this.windowsBinary)) throw failure('未找到 WASAPI 组件，请运行 Windows 音频构建脚本')
+        this.binary = this.windowsBinary
+        return
+      }
       if (process.platform !== 'darwin') throw failure('CoreAudio 输出仅适用于 macOS')
       const swift = await findExecutable('swiftc')
       if (!swift) throw failure('原生输出需要 Apple Command Line Tools（swiftc）')
@@ -226,8 +236,9 @@ export class NativeAudioOutput {
     await this.init()
     if (this.disposed) throw failure('原生输出已关闭')
     if (this.process) return
-    const child = spawn(this.binary, [], { stdio: ['pipe', 'pipe', 'pipe'], shell: false })
+    const child = spawn(this.binary, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], shell: false })
     this.process = child
+    child.stdout.setEncoding("utf8")
     let buffer = ''
     child.stdout.on('data', (chunk) => {
       buffer += chunk
@@ -237,7 +248,7 @@ export class NativeAudioOutput {
       }
     })
     child.stderr.on('data', () => {})
-    const failed = () => { if (this.process === child) this.process = null; for (const entry of this.pending.values()) { clearTimeout(entry.timer); entry.reject(failure('CoreAudio 进程已退出，请重新选择输出')) }; this.pending.clear() }
+    const failed = () => { if (this.process && this.process !== child) return; this.process = null; for (const entry of this.pending.values()) { clearTimeout(entry.timer); entry.reject(failure('原生音频进程已退出，请重新选择输出')) }; this.pending.clear() }
     child.on('error', failed); child.on('exit', failed)
     child.stdin.on('error', () => {})
   }
@@ -245,7 +256,7 @@ export class NativeAudioOutput {
     await this.start()
     return new Promise((resolve, reject) => {
       const id = ++this.serial
-      const timer = setTimeout(() => { this.pending.delete(id); reject(failure('CoreAudio 响应超时')); this.process?.kill() }, 10000)
+      const timer = setTimeout(() => { this.pending.delete(id); reject(failure('原生音频响应超时')); this.process?.kill() }, 10000)
       this.pending.set(id, { resolve, reject, timer })
       this.process.stdin.write(`${JSON.stringify({ ...command, id })}\n`)
     })
@@ -268,10 +279,58 @@ export class NativeAudioOutput {
     if (this.nextLease === lease) { this.nextLease?.release?.(); this.nextLease = null }
     return state
   }
+  // The native host opens a stream synchronously. Interrupt only requests
+  // belonging to that opening, never the playing clip or a later Range seek.
+  watchOpening(url, response) {
+    const opening = this.openings.get(url.searchParams.get('opening'))
+    if (!opening) return
+    const cancel = () => {
+      if (response.headersSent) response.destroy()
+      else { response.writeHead(409); response.end() }
+    }
+    if (opening.signal.aborted) return cancel()
+    opening.signal.addEventListener('abort', cancel, { once: true })
+    const detach = () => {
+      opening.signal.removeEventListener('abort', cancel)
+      opening.listeners.delete(detach)
+      response.off('close', detach)
+    }
+    opening.listeners.add(detach)
+    response.once('close', detach)
+  }
+  async openTrack(command, controller) {
+    if (controller.signal.aborted) throw aborted()
+    if (!this.windowsBinary || !command.path.startsWith('http://127.0.0.1:')) return this.send(command)
+    const key = String(++this.openSerial)
+    const opening = { signal: controller.signal, listeners: new Set() }
+    this.openings.set(key, opening)
+    try {
+      const url = new URL(command.path)
+      url.searchParams.set('opening', key)
+      return await this.send({ ...command, path: url.href })
+    } finally {
+      for (const detach of opening.listeners) detach()
+      this.openings.delete(key)
+    }
+  }
+  async prepareTrack({ trackId, quality }, options) {
+    if (this.windowsBinary && /^(qq-[A-Za-z0-9]{1,64}|ne-\d{1,24})$/.test(trackId)) {
+      return { path: this.onlineSource(trackId, quality) }
+    }
+    const source = this.trackFile(trackId)
+    if (this.windowsBinary && /\.(wav|mp3|flac|m4a|aac|wma)$/i.test(source?.path)) {
+      const { file } = await checkedSource(source)
+      return { path: file }
+    }
+    return this.decoder.prepare(source, options)
+  }
   async command(value) {
     const actions = new Set(['play', 'pause', 'stop', 'seek', 'volume', 'device', 'state', 'transition', 'prepareNext', 'cancelNext'])
+    if (value.replayGain !== undefined && (!Number.isFinite(value.replayGain) || value.replayGain < 0 || value.replayGain > 4)) throw failure('无效响度增益', 400)
+    if (this.windowsBinary) actions.add('replayGain')
     if (!actions.has(value.action)) throw failure('未知音频操作', 400)
-    if (value.deviceId !== undefined && !/^(default|\d+)$/.test(value.deviceId)) throw failure('无效输出设备', 400)
+    if (value.deviceId !== undefined && (typeof value.deviceId !== 'string' || !(this.windowsBinary
+      ? /^(?:exclusive:)?(?:default|[A-Za-z0-9+/]{4,512}={0,2})$/ : /^(default|\d+)$/).test(value.deviceId))) throw failure('无效输出设备', 400)
     for (const key of ['position', 'volume']) if (value[key] !== undefined && (typeof value[key] !== 'number' || !Number.isFinite(value[key]) || value[key] < 0)) throw failure(`无效 ${key}`, 400)
     if (value.volume !== undefined && value.volume > 1) throw failure('音量超出范围', 400)
     if (value.fadeEnabled !== undefined && typeof value.fadeEnabled !== 'boolean') throw failure('无效淡入淡出设置', 400)
@@ -280,6 +339,7 @@ export class NativeAudioOutput {
     if (value.action === 'play' && value.trackId === undefined) throw failure('无效歌曲 ID', 400)
     const transitionSettings = value.transitionMode !== undefined ? { transitionMode: value.transitionMode }
       : value.fadeEnabled !== undefined ? { fadeEnabled: value.fadeEnabled } : {}
+    if (value.action === 'replayGain') return this.send({ action: 'replayGain', trackId:value.trackId, replayGain:value.replayGain })
     if (value.action === 'transition') {
       if (!Object.keys(transitionSettings).length) throw failure('缺少歌曲衔接方式', 400)
       // A setting edit never aborts preparation or restarts the playing source.
@@ -289,7 +349,13 @@ export class NativeAudioOutput {
     }
     if (value.action === 'volume') { this.desiredVolume = value.volume ?? this.desiredVolume; return this.send({ action: 'volume', volume: this.desiredVolume }) }
     if (value.action === 'state') return this.observeState(await this.send({ action: 'state' }))
-    if (value.action === 'cancelNext') return this.cancelNext()
+    if (value.action === 'cancelNext') {
+      if (value.supersede === true && this.windowsBinary) {
+        ++this.operation
+        this.preparing?.abort()
+      }
+      return this.cancelNext()
+    }
     if (value.action === 'prepareNext') {
       if (value.trackId === undefined) throw failure('缺少下一首歌曲 ID', 400)
       this.invalidateNext()
@@ -310,9 +376,9 @@ export class NativeAudioOutput {
         // The spare consumes integer frames in the engine's existing rate.
         // Explicit normalization avoids AVAudioPlayerNode's fractional SRC tail
         // varying by direction and inserting/doubling one boundary sample.
-        decoded = await this.decoder.prepare(this.trackFile(value.trackId), { signal: controller.signal, retain: true, targetSampleRate: current.outputSampleRate })
+        decoded = await this.prepareTrack(value, { signal: controller.signal, retain: true, targetSampleRate: current.outputSampleRate })
         if (!valid()) throw aborted()
-        const state = this.observeState(await this.send({ action: 'prepareNext', path: decoded.path, trackId: value.trackId, afterTrackId: current.trackId, afterBoundarySerial: current.boundarySerial }))
+        const state = this.observeState(await this.openTrack({ action: 'prepareNext', path: decoded.path, trackId: value.trackId, replayGain: value.replayGain, afterTrackId: current.trackId, afterBoundarySerial: current.boundarySerial }, controller))
         if (!valid()) throw aborted()
         this.nextLease = { trackId: value.trackId, boundarySerial: current.boundarySerial ?? 0, release: decoded.release }
         decoded = null
@@ -348,26 +414,37 @@ export class NativeAudioOutput {
       if (operation !== this.operation) throw aborted()
       if (current.trackId === value.trackId && value.position === undefined) {
         if (current.playing) return this.send({ action: 'volume', volume: this.desiredVolume, ...this.transitionSettings })
-        if (current.currentTime < current.duration) return this.send({ action: 'play', volume: this.desiredVolume, ...this.transitionSettings })
+        if (!current.finished && current.currentTime < current.duration) return this.send({ action: 'play', volume: this.desiredVolume, ...this.transitionSettings })
       }
       const fadeOut = this.transitionSettings.transitionMode !== undefined
         ? this.transitionSettings.transitionMode !== 'gapless' : this.transitionSettings.fadeEnabled === true
+      const fast = !!this.windowsBinary && value.manual === true
       if (current.playing && fadeOut) {
-        await this.send({ action: 'fadeOut' })
-        await new Promise((resolve) => setTimeout(resolve, 450))
+        await this.send({ action: 'fadeOut', manual: fast })
+        await new Promise((resolve) => setTimeout(resolve, fast ? 140 : 450))
         if (operation !== this.operation) throw aborted()
       }
       await this.send({ action: 'stop' })
       this.activeLease?.release?.(); this.activeLease = null
-      const decoded = await this.decoder.prepare(this.trackFile(value.trackId), { signal: controller.signal, retain: true })
+      const decoded = await this.prepareTrack(value, { signal: controller.signal, retain: true })
       try {
         if (operation !== this.operation) throw aborted()
-        this.preparing = null
-        const state = await this.send({ action: 'play', path: decoded.path, trackId: value.trackId, position: value.position, deviceId: this.deviceId, volume: this.desiredVolume, ...this.transitionSettings })
+        const state = await this.openTrack({ action: 'play', manual: fast, path: decoded.path, trackId: value.trackId, replayGain: value.replayGain, position: value.position, deviceId: this.deviceId, volume: this.desiredVolume, ...this.transitionSettings }, controller)
         if (operation !== this.operation) throw aborted()
         this.activeLease = { trackId: value.trackId, release: decoded.release }
         return this.observeState(state)
       } catch (error) { decoded.release?.(); throw error }
+      finally { if (this.preparing === controller) this.preparing = null }
+    }
+    if (this.windowsBinary && value.action === 'stop' && value.manual === true &&
+        value.transitionMode !== 'gapless') {
+      const current = await this.send({ action: 'state' })
+      if (operation !== this.operation) throw aborted()
+      if (current.playing) {
+        await this.send({ action: 'fadeOut', manual: true })
+        await new Promise(resolve => setTimeout(resolve, 140))
+        if (operation !== this.operation) throw aborted()
+      }
     }
     const state = await this.send({ action: value.action, deviceId: value.deviceId, position: value.position })
     if (value.action === 'device') this.deviceId = state.deviceId

@@ -19,15 +19,18 @@ for %%F in (RhineWeb.exe %FILES% runtime\node\node.exe runtime\resources\rhine\s
   if not exist "%SRC%\%%F" goto incomplete
   if not exist "%TARGET%%%F" goto invalidtarget
 )
-rem The installed Node checks the new program before any backup or write.
+rem Use only the installed Node. Inspect the package without executing its code.
 set "CHECK=const fs=require('fs'),p=require('path'),{SRC:s,DEST:t}=process.env;"
-set "CHECK=%CHECK%const a=fs.realpathSync(s),b=fs.realpathSync(t);"
-set "CHECK=%CHECK%if(a.toLowerCase()===b.toLowerCase()||b.toLowerCase().startsWith(a.toLowerCase()+p.sep))process.exit(1);"
+set "CHECK=%CHECK%const a=fs.realpathSync(s),b=fs.realpathSync(t),inside=(x,y)=>(x+p.sep).toLowerCase().startsWith((y+p.sep).toLowerCase());"
+set "CHECK=%CHECK%if(inside(b,a)||inside(a,p.join(b,'runtime')))process.exit(1);"
 set "CHECK=%CHECK%for(const d of [a,b])for(const n of ['runtime','runtime/node','runtime/resources','runtime/resources/rhine','runtime/.previous']){const f=p.join(d,n);if(fs.existsSync(f)&&fs.lstatSync(f).isSymbolicLink())process.exit(1)}"
+set "CHECK=%CHECK%function file(base,name){const f=p.resolve(base,name);if(!inside(f,base)||fs.realpathSync(f).toLowerCase()!==f.toLowerCase())process.exit(1);const st=fs.statSync(f);if(!st.isFile()||!st.size)process.exit(1);return f}"
+set "CHECK=%CHECK%for(const n of ['RhineWeb.exe','runtime/node/node.exe','WebView2Loader.dll','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll'])file(a,n);"
 set "CHECK=%CHECK%const r=p.join(a,'runtime/resources/rhine');"
-set "CHECK=%CHECK%for(const n of ['package.json','scripts/music-library.mjs','scripts/metadata-worker.mjs','node_modules/music-metadata/package.json','qq-api/package.json','qq-api/node_modules/@yakult-green-tea/qq-music-api/package.json','dist/index.html','dist/sw.js'])if(!fs.statSync(p.join(r,n)).size)process.exit(1);"
-set "CHECK=%CHECK%for(const n of ['music-library','metadata-worker','metadata-parser']){const f=p.join(r,'scripts',n+'.mjs');if(fs.existsSync(f))for(const m of fs.readFileSync(f,'utf8').matchAll(/from\s+['\x22](\.\/[\w.-]+\.mjs)['\x22]/g))if(!fs.existsSync(p.join(r,'scripts',m[1])))process.exit(1)}"
-set "CHECK=%CHECK%const files=JSON.parse(fs.readFileSync(p.join(r,'dist/pwa-build.json'),'utf8')).files;if(!files.includes('index.html')||!files.every(n=>fs.statSync(p.join(r,'dist',n)).isFile()))process.exit(1)"
+set "CHECK=%CHECK%for(const n of ['package.json','native/windows/bin/RhineWasapi.exe','native/windows/bin/NAudio.dll','node_modules/music-metadata/package.json','node_modules/music-metadata/lib/index.js','node_modules/opencc-js/package.json','node_modules/opencc-js/dist/esm/full.js'])file(r,n);"
+set "CHECK=%CHECK%for(const n of ['node_modules/undici/package.json','node_modules/undici/index.js','node_modules/undici/lib/dispatcher/agent.js','qq-api/package.json','qq-api/node_modules/@yakult-green-tea/qq-music-api/package.json','qq-api/node_modules/@yakult-green-tea/qq-music-api/dist/src/app.js'])file(r,n);"
+set "CHECK=%CHECK%const scripts=new Set(['music-server.mjs','metadata-worker.mjs']);for(const n of scripts){const js=fs.readFileSync(file(r,'scripts/'+n),'utf8');for(const m of js.matchAll(/from\s+['\x22]\.\/([\w.-]+\.mjs)['\x22]/g))scripts.add(m[1])}"
+set "CHECK=%CHECK%const dist=p.join(r,'dist');file(dist,'sw.js');const files=JSON.parse(fs.readFileSync(file(dist,'pwa-build.json'),'utf8')).files;if(!Array.isArray(files)||!files.includes('index.html'))process.exit(1);for(const n of files)file(dist,n);"
 "%TARGET%runtime\node\node.exe" -e "%CHECK%" 2>nul
 if errorlevel 1 goto incomplete
 

@@ -1,3 +1,4 @@
+import { onlineAlbum, searchCatalog, onlineQuality, qualityOptions, type OnlineTrack } from "./music-online-search";
 import "@kitlangton/rolling-number/styles.css";
 import "./style.css";
 import "./quality-settings.css";
@@ -89,7 +90,7 @@ import {
 } from "./music-lyrics-preferences";
 import { setupMusicCssMotion } from "./music-css-motion";
 import { escapeHtml as esc } from "./html";
-import { readPlayScope, scopedTracks, writePlayScope } from "./music-play-scope";
+import { queueForSelectedTrack, readPlayScope, scopedTracks, writePlayScope } from "./music-play-scope";
 import { albumTitleMarkup, setupMusicTitleLayout } from "./music-title";
 import { setupMusicTextMotion } from "./music-text-motion";
 import { setupTransportTitle } from "./music-transport-title";
@@ -167,7 +168,12 @@ const preferences = {
     artistGridAllRatios: false,
     audioBackend: "browser" as "browser" | "coreaudio",
     outputDeviceId: "default",
+    gainMode: "off" as "off" | "track" | "album",
+    gainProtect: true,
+    gainWait: false,
+    gainPreamp: 0,
     quality: "high" as QualityPreset,
+    uiFontSize: 100,
     reduced: false,
     volume: 0.65,
     // Leave unset until legacy preferences have been read; a default here
@@ -182,6 +188,7 @@ const preferences = {
     renderQuality: undefined as RenderQuality | undefined,
     motionSpeed: 1,
     lastAlbumId: "",
+    lastOnlineAlbums: {} as Record<string, string>,
     lyricSource: "local" as "local" | "online",
     lyricProviders: ["amll-ttml", "netease", "lrclib"] as string[],
     polishShelfKeys: undefined as string[] | undefined,
@@ -198,7 +205,12 @@ const preferences = {
       artistGridAllRatios: boolean;
       audioBackend: "browser" | "coreaudio";
       outputDeviceId: string;
+      gainMode: "off" | "track" | "album";
+      gainProtect: boolean;
+      gainWait: boolean;
+      gainPreamp: number;
       quality: QualityPreset;
+      uiFontSize: number;
       reduced: boolean;
       volume: number;
       songTransition: SongTransitionMode;
@@ -213,6 +225,7 @@ const preferences = {
       motionSpeed: number;
       fpsLimit: 60 | 120 | 144;
       lastAlbumId: string;
+      lastOnlineAlbums: Record<string, string>;
       lyricSource: "local" | "online";
       lyricProviders: string[];
       polishShelfKeys: string[];
@@ -228,6 +241,12 @@ preferences.songTransition = normalizeSongTransition(preferences.songTransition,
 preferences.showSongTransitionControl = preferences.showSongTransitionControl !== false;
 preferences.miniPlayerEnabled = preferences.miniPlayerEnabled !== false;
 delete preferences.songFade;
+const uiFontSizes = [90, 100, 110, 120, 130];
+function applyUiFontSize(value: number) {
+  preferences.uiFontSize = uiFontSizes.includes(value) ? value : 100;
+  document.documentElement.style.setProperty("--ui-font-scale", String(preferences.uiFontSize / 100));
+}
+applyUiFontSize(preferences.uiFontSize);
 let renderQuality = normalizeQuality(
   preferences.renderQuality || qualityPresets[preferences.quality],
 );
@@ -262,12 +281,9 @@ const sortLabels: Record<MusicSortMode, { name: string; column: string; code: st
 const sortLabel = sortLabels[preferences.sortMode];
 type SourceMode = "local" | "qq" | "netease";
 interface QQPlaylist { id: string; name: string; cover: string; songCount: number; creator: string }
-interface QQSong { id: string; mid: string; title: string; artist: string; album: string; albumMid: string; cover: string; duration: number }
-interface QQPlaylistDetail { id: string; name: string; cover: string; description: string; songs: QQSong[] }
 interface OnlineAccount { id: string; nickname?: string; avatar?: string; vip?: boolean }
 interface QQSession { loggedIn: boolean; profile: { uin: string; nickname?: string; avatar?: string } | null; accounts?: OnlineAccount[]; activeId?: string }
 interface NeteasePlaylist { id: number; name: string; coverImgUrl?: string; userId: number; creator?: { userId?: number }; subscribed?: boolean; specialType?: number; trackCount?: number }
-interface NeteaseSong { id: number; name: string; ar?: Array<{ name?: string }>; al?: { name?: string; picUrl?: string }; dt?: number }
 interface NeteaseSession { loggedIn: boolean; profile: { uid: string; nickname?: string; avatar?: string } | null; accounts?: OnlineAccount[]; activeId?: string }
 let sourceMode: SourceMode = "local";
 // 启动恢复音源与用户手动切换可能并发；只允许最后发起的切换落地。
@@ -313,10 +329,12 @@ let neGenres: MusicGenre[] | null = null;
 let localGenres: MusicGenre[] | null = null;
 let qqSession: QQSession = { loggedIn: false, profile: null };
 let neSession: NeteaseSession = { loggedIn: false, profile: null };
-let qqQr: { image: string; key: string } | null = null;
-let neQr: { image: string; key: string } | null = null;
-let qqLoginTimer = 0;
-let neLoginTimer = 0;
+type OnlineMode = "qq" | "netease";
+const loginTasks: Partial<Record<OnlineMode, AbortController>> = {};
+const loginContent = { qq: "", netease: "" };
+const sessionVersion = { qq: 0, netease: 0 };
+const sessionHint = { qq: "正在检查登录状态…", netease: "正在检查登录状态…" };
+
 let libraryReceived = false,
   scanSubmitting = false;
 
@@ -373,6 +391,7 @@ let toastTimer: ReturnType<typeof setTimeout>,
   pollTimer: ReturnType<typeof setTimeout> | undefined;
 let columnMemory = new Map<string, string>();
 let playerState: MusicPlayerState;
+let windowsOutput = false;
 let outputBusy = false;
 let audioOutputsChecked = false;
 let outputStatus = "正在检查本机音频输出…";
@@ -382,6 +401,12 @@ const player = new MusicPlayer({
   bgmEnabled: preferences.bgm,
   bgmVolume: preferences.bgmVolume,
 });
+function syncReplayGain() {
+  if (!["track", "album"].includes(preferences.gainMode)) preferences.gainMode = "off";
+  preferences.gainPreamp = Math.max(-12, Math.min(12, Number(preferences.gainPreamp) || 0));
+  player.setReplayGain({ mode: preferences.gainMode, preferGain: preferences.gainWait === true, protect: preferences.gainProtect !== false, preamp: preferences.gainPreamp });
+}
+syncReplayGain();
 installDesktopBridge(player);
 installPerfHud();
 const libraryDrawer = new LibraryDrawer(player);
@@ -508,6 +533,7 @@ stage.innerHTML = `
     </div>
     <nav class="music-topnav" aria-label="音乐终端导航">
       <button data-action="search" aria-label="音乐库">${icons.folder}<span>音乐库</span></button>
+      <button type="button" id="online-sync" hidden aria-label="同步当前音源" title="同步当前音源的账号和歌单">${svg('<path d="M20 11a8 8 0 0 0-14-5L3 9m0-6v6h6M4 13a8 8 0 0 0 14 5l3-3m0 6v-6h-6"/>')}</button>
       <button data-action="sync-library" id="sync-library" aria-label="同步音乐库" title="重新扫描音乐文件夹，把新增、删除和改动过的歌曲同步进来"><span id="sync-library-text">同步</span></button>
       <button data-action="open-library" aria-label="全部歌曲">${svg('<path d="M4 6h16M4 12h16M4 18h10"/>')}<span>全部歌曲</span></button>
       <div class="root-switch" id="root-switch-wrap" hidden>
@@ -565,7 +591,12 @@ stage.innerHTML = `
         <span id="seek-volume-value" class="rhine-volume-value">70%</span>
         <input type="range" id="seek-volume-range" min="0" max="100" step="1" value="70" aria-label="音量大小">
       </span>
-      <span id="seek-quality" class="rhine-seek-quality" hidden></span>
+      <div id="seek-quality" class="rhine-seek-quality" hidden>
+        <button type="button" id="quality-select" aria-label="选择在线播放音质" aria-haspopup="menu" aria-controls="quality-menu" aria-expanded="false" title="选择音质">
+          <span id="quality-label"></span>${svg('<path d="m6 9 6 6 6-6"/>')}
+        </button>
+        <div id="quality-menu" role="menu" aria-label="在线播放音质" hidden></div>
+      </div>
       <button type="button" class="rhine-seek-btn" id="seek-shuffle" aria-pressed="false" aria-label="随机播放">顺序</button>
       <button type="button" class="rhine-seek-btn" id="seek-repeat" aria-pressed="false" aria-label="循环模式">循环关</button>
       <button type="button" class="rhine-seek-btn" id="seek-scope" aria-label="播放范围" aria-expanded="false">全部</button>
@@ -614,9 +645,216 @@ document.documentElement.dataset.rhineSource = sourceMode;
 
 const navSearch = $("#nav-search") as HTMLInputElement;
 const navSearchPanel = $("#nav-search-panel") as HTMLElement;
+let catalog: ReturnType<typeof searchCatalog> | undefined;
+const externalAlbums = new WeakMap<MusicTrack, MusicAlbum>();
+const searchTracks = new Map<string, OnlineTrack>();
+const pendingSaves = new Set<string>();
+let searchRequest: AbortController | undefined;
+const resultIcons = {
+  next: svg('<path d="M4 5l11 7-11 7zM19 5v14"/>'),
+  info: svg('<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7v.5" stroke-width="2"/>'),
+  save: svg('<path d="M12 21 4 13C-2 6 7 0 12 7c5-7 14-1 8 6Z"/>'),
+};
+
+function resultRow(track: OnlineTrack) {
+  searchTracks.set(track.id, track);
+  const saved = catalog?.entries.get(track.id)?.lanes;
+  const favorite = saved && [...saved].some(lane => lane.endsWith("-fav"));
+  const button = (op: keyof typeof resultIcons, label: string) =>
+    `<button type="button" data-result-op="${op}" title="${label}" aria-label="${label} · ${esc(track.title)}">${resultIcons[op]}</button>`;
+  return `<div class="catalog-hit${favorite ? " liked" : ""}" data-result-id="${esc(track.id)}">
+    <button type="button" class="nav-search-row" data-result-op="play" title="播放 · ${esc(track.title)}">
+      <span class="nav-search-cover">${track.coverUrl ? `<img loading="lazy" alt="" src="${esc(track.coverUrl)}">` : "♪"}</span>
+      <span class="nav-search-copy"><strong>${esc(track.title)}</strong><small>${esc([track.artist, track.releaseTitle].filter(Boolean).join(" · "))}</small></span>
+    </button>
+    ${button("next","下一首播放")}${button("info","歌曲详情")}${button("save",favorite ? "已喜欢 · 收藏到其他歌单" : "收藏到歌单")}
+  </div>`;
+}
+
+function placeSearchPanel() {
+  if (!catalog || navSearchPanel.hidden) return;
+  const anchor = navSearch.getBoundingClientRect();
+  const top = anchor.bottom + 14;
+  const left = Math.max(12, Math.min(innerWidth - 12, anchor.right + 10) - navSearchPanel.offsetWidth);
+  navSearchPanel.style.left = left + "px";
+  navSearchPanel.style.top = top + "px";
+  navSearchPanel.style.maxHeight = Math.min(480, innerHeight - top - 18) + "px";
+}
+window.addEventListener("resize", placeSearchPanel);
+
+async function renderOnlineSearch(query: string, source: NonNullable<typeof catalog>) {
+  searchRequest?.abort();
+  const task = searchRequest = new AbortController();
+  searchTracks.clear();
+  const personal = source.matches(query);
+  const heading = (text: string) => `<h4>${esc(text)}</h4>`;
+  const empty = (text: string) => `<p class="nav-search-empty" role="status">${esc(text)}</p>`;
+  const more = personal.length > 5 ? `<details><summary>其余 ${personal.length - 5} 首歌单歌曲</summary></details>` : "";
+  navSearchPanel.innerHTML = (personal.length ? heading("我的歌单") + personal.slice(0, 5).map(resultRow).join("") + more : "")
+    + heading(sourceLabel(source.mode) + " · 在线曲库") + '<div class="catalog-remote">' + empty("搜索中…") + '</div>';
+  navSearchPanel.hidden = false;
+  if (typeof navSearchPanel.showPopover === "function" && !navSearchPanel.matches(":popover-open")) navSearchPanel.showPopover();
+  navSearchPanel.scrollTop = 0;
+  placeSearchPanel();
+  const remote = navSearchPanel.querySelector<HTMLElement>(".catalog-remote")!;
+  const matched = new Set(personal.map(track => track.id));
+  navSearchPanel.querySelector("details")?.addEventListener("toggle", event => {
+    const details = event.target as HTMLDetailsElement;
+    if (task.signal.aborted || !details.open) return;
+    details.insertAdjacentHTML("beforeend", personal.slice(5).map(resultRow).join(""));
+  }, { once: true });
+  try {
+    const rows = await request<Record<string, unknown>[]>(`/api/online/${source.mode}/search?q=${encodeURIComponent(query)}&limit=20`,
+      undefined, AbortSignal.any([task.signal, AbortSignal.timeout(18000)]));
+    if (task.signal.aborted || source !== catalog) return;
+    const hits: string[] = [];
+    for (const raw of rows) {
+      const album = onlineAlbum(source.mode, raw, "search-" + source.mode);
+      const track = album?.tracks[0] as OnlineTrack | undefined;
+      if (!album || !track || matched.has(track.id) || searchTracks.has(track.id)) continue;
+      album.title = track.releaseTitle || track.title;
+      externalAlbums.set(track, album);
+      hits.push(resultRow(track));
+    }
+    remote.innerHTML = hits.join("") || empty(personal.length ? "没有更多匹配歌曲" : "未找到匹配歌曲");
+  } catch {
+    if (!task.signal.aborted) remote.innerHTML = '<button class="catalog-retry" type="button" data-result-op="retry">在线搜索暂不可用 · 重试</button>';
+  }
+}
+
+let infoRequest: AbortController | undefined;
+let returnToHits: (() => void) | undefined;
+
+function showTrackInfo(track: OnlineTrack, button: HTMLElement, mode: OnlineMode) {
+  const scroll = navSearchPanel.scrollTop;
+  const task = infoRequest = new AbortController();
+  const view = document.createElement("section");
+  view.className = "track-preview";
+  view.setAttribute("aria-label", "歌曲详情");
+  view.innerHTML = `<div class="preview-tools">
+    <button type="button" data-result-op="back">‹ 返回搜索结果</button>
+    <span>${sourceLabel(mode)}</span>
+    <button type="button" data-result-op="close" aria-label="关闭详情">×</button></div>
+    <div class="preview-summary">
+      <div class="preview-cover">${track.coverUrl ? `<img src="${esc(track.coverUrl)}" alt="">` : "♪"}</div>
+      <div><h3>${esc(track.title)}</h3><p>${esc(track.artist)}</p>
+      <p>${esc(track.releaseTitle || "未知专辑")}${track.duration > 0 ? " · " + time(track.duration) : ""}</p></div>
+    </div>
+    <div class="preview-lyrics" tabindex="0" aria-label="歌词">正在加载歌词…</div>`;
+  navSearchPanel.classList.add("show-preview");
+  navSearchPanel.append(view);
+  navSearchPanel.scrollTop = 0;
+  view.querySelector("button")?.focus({ preventScroll: true });
+  returnToHits = () => {
+    task.abort();
+    view.remove();
+    navSearchPanel.classList.remove("show-preview");
+    returnToHits = undefined;
+    navSearchPanel.scrollTop = scroll;
+    button.focus({ preventScroll: true });
+  };
+  const lyrics = view.querySelector<HTMLElement>(".preview-lyrics")!;
+  type Lines = { status: string; lines: { text: string; translation?: string }[] };
+  void request<Lines>(`/api/lyrics/${encodeURIComponent(track.id)}?mode=${mode}`, undefined,
+    AbortSignal.any([task.signal, AbortSignal.timeout(20000)])).then(result => {
+    if (task.signal.aborted) return;
+    if (result.status === "error") throw new Error();
+    lyrics.innerHTML = result.lines.filter(line => line.text.trim()).map(line =>
+      `<p>${esc(line.text)}${line.translation ? `<span>${esc(line.translation)}</span>` : ""}</p>`
+    ).join("") || "暂无歌词";
+  }).catch(() => {
+    if (!task.signal.aborted) lyrics.textContent = "歌词加载失败，请稍后重新查看";
+  });
+}
+
+async function handleSearchAction(button: HTMLElement) {
+  const source = catalog;
+  if (!source) return;
+  const op = button.dataset.resultOp;
+  if (op === "back") { returnToHits?.(); return; }
+  if (op === "close") { closeNavSearch(); return; }
+  if (op === "retry") { renderNavSearch(); return; }
+  const row = button.closest<HTMLElement>("[data-result-id]");
+  const track = searchTracks.get(row?.dataset.resultId ?? "");
+  if (!track || !row) return;
+  if (op === "info") { showTrackInfo(track, button, source.mode); return; }
+  if (op === "save") {
+    const existing = navSearchPanel.querySelector(".catalog-lists");
+    const toggle = existing?.parentElement === row;
+    existing?.remove();
+    if (toggle) return;
+    const lanes = source.entries.get(track.id)?.lanes;
+    const lists = source.lists.map((list, index) => {
+      const saved = lanes?.has(list.lane);
+      return `<button type="button" data-result-op="commit" data-index="${index}" ${saved ? "disabled" : ""}>${esc(list.name)}${saved ? " · 已收藏" : ""}</button>`;
+    });
+    row.insertAdjacentHTML("beforeend", `<div class="catalog-lists"><h4>收藏到${sourceLabel(source.mode)}歌单</h4>${lists.join("") || "暂无可用歌单"}</div>`);
+    row.querySelector(".catalog-lists")?.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  if (op === "commit") {
+    const list = source.lists[Number(button.dataset.index)];
+    if (!list || source.entries.get(track.id)?.lanes.has(list.lane)) return;
+    if (!/^[1-9]\d*$/.test(track.platformId)) { notify("缺少平台歌曲编号，暂时无法收藏"); return; }
+    const key = [source.owner, list.id, track.id].join(":");
+    if (pendingSaves.has(key)) return;
+    pendingSaves.add(key);
+    button.textContent = "正在添加…";
+    try {
+      const result = await request<{ saved: boolean }>(`/api/online/${source.mode}/playlist/add`, {
+        owner: source.owner, playlistId: list.id, songId: track.platformId, mid: track.id.slice(3),
+      }, AbortSignal.timeout(45000));
+      if (!result.saved) throw new Error("请检查平台歌单");
+      source.remember(track, list.lane);
+      if (catalog !== source) return;
+      if (list.lane.endsWith("-fav")) {
+        row.classList.add("liked");
+        const save = row.querySelector<HTMLButtonElement>('[data-result-op="save"]');
+        if (save) {
+          save.title = "已喜欢 · 收藏到其他歌单";
+          save.setAttribute("aria-label", save.title + " · " + track.title);
+        }
+      }
+      button.closest(".catalog-lists")?.remove();
+      notify(`已收藏到「${list.name}」`);
+      await insertSavedTrack(track, list.lane, list.name).catch(() => notify("收藏成功，请点击同步刷新货架"));
+    } catch (error) {
+      button.textContent = list.name;
+      notify((error as Error).message);
+    } finally { pendingSaves.delete(key); }
+    return;
+  }
+  if (op === "next") {
+    if (player.state.currentTrack?.id === track.id) { notify("正在播放这首歌"); return; }
+    player.playNext(track);
+    notify("下一首播放：" + track.title);
+    return;
+  }
+  if (op === "play") {
+    preserveShelfFor = track.id;
+    pendingFollowAlbumId = null;
+    const queue = [...player.state.queue];
+    if (!queue.some(item => item.id === track.id)) queue.splice(player.state.currentIndex + 1, 0, track);
+    closeNavSearch();
+    navSearch.blur();
+    await player.play(track.id, queue);
+  }
+}
+
 let navSearchTimer: number | undefined;
 const closeNavSearch = () => {
+  window.clearTimeout(navSearchTimer);
+  searchRequest?.abort();
+  searchTracks.clear();
+  infoRequest?.abort();
+  returnToHits = undefined;
+  navSearchPanel.classList.remove("show-preview");
+  if (typeof navSearchPanel.hidePopover === "function" && navSearchPanel.matches(":popover-open")) navSearchPanel.hidePopover();
+  navSearchPanel.style.removeProperty("left");
+  navSearchPanel.style.removeProperty("top");
+  navSearchPanel.style.removeProperty("max-height");
   navSearchPanel.hidden = true;
+  navSearchPanel.replaceChildren();
 };
 /**
  * Prefix search over the whole library: song titles first, then performers.
@@ -647,8 +885,11 @@ const navSearchHits = (query: string) => {
 const renderNavSearch = () => {
   const query = navSearch.value.trim();
   if (!query) {
-    navSearchPanel.replaceChildren();
     closeNavSearch();
+    return;
+  }
+  if (catalog) {
+    void renderOnlineSearch(query, catalog);
     return;
   }
   const rows = navSearchHits(query)
@@ -668,27 +909,52 @@ const renderNavSearch = () => {
     : '<p class="nav-search-empty">没有找到匹配的歌曲或专辑</p>';
   navSearchPanel.hidden = false;
 };
-navSearch.addEventListener("input", () => {
+navSearch.addEventListener("input", (event) => {
+  closeNavSearch();
+  if (!(event as InputEvent).isComposing)
+    navSearchTimer = window.setTimeout(renderNavSearch, catalog ? 300 : 120);
+});
+navSearch.addEventListener("compositionend", () => {
   window.clearTimeout(navSearchTimer);
-  navSearchTimer = window.setTimeout(renderNavSearch, 120);
+  navSearchTimer = window.setTimeout(renderNavSearch, catalog ? 300 : 120);
 });
 navSearch.addEventListener("focus", () => {
-  if (navSearch.value.trim()) renderNavSearch();
+  if (navSearch.value.trim() && navSearchPanel.hidden) renderNavSearch();
 });
 navSearch.addEventListener("keydown", (event) => {
+  event.stopPropagation();
+  if (event.isComposing) return;
   if (event.key === "Escape") {
     navSearch.value = "";
-    navSearchPanel.replaceChildren();
     closeNavSearch();
     navSearch.blur();
   } else if (event.key === "Enter") {
     event.preventDefault();
-    // Enter jumps to the first hit without ever starting playback.
+    if (navSearchPanel.hidden) {
+      window.clearTimeout(navSearchTimer);
+      renderNavSearch();
+      if (catalog) return;
+    }
+    if (catalog) {
+      navSearchPanel.querySelector<HTMLButtonElement>('[data-result-op="play"]')?.click();
+      return;
+    }
+    // Local search only locates an album.
     const first = navSearchPanel.querySelector<HTMLElement>("[data-album]");
     if (first) first.click();
   }
 });
+navSearchPanel.addEventListener("wheel", event => event.stopPropagation(), { passive: true });
+navSearchPanel.addEventListener("keydown", event => {
+  event.stopPropagation();
+  if (event.key === "Escape") {
+    if (returnToHits) returnToHits();
+    else closeNavSearch();
+  }
+});
 navSearchPanel.addEventListener("click", (event) => {
+  const action = (event.target as HTMLElement).closest<HTMLElement>("[data-result-op]");
+  if (action) { void handleSearchAction(action); return; }
   const row = (event.target as HTMLElement).closest<HTMLElement>("[data-album]");
   if (!row) return;
   revealAlbum(row.dataset.album!, row.dataset.searchTrack);
@@ -698,7 +964,6 @@ navSearchPanel.addEventListener("click", (event) => {
 document.addEventListener(
   "pointerdown",
   (event) => {
-    if (navSearchPanel.hidden) return;
     const target = event.target as Node;
     if (!navSearchPanel.contains(target) && target !== navSearch) closeNavSearch();
   },
@@ -790,6 +1055,7 @@ function currentAlbum() {
 }
 /** 全部歌曲抽屉可以播放当前专辑架之外的歌，封面和媒体信息要回退到全库查找。 */
 function albumForTrack(track?: MusicTrack | null): MusicAlbum | undefined {
+  if (track && externalAlbums.has(track)) return externalAlbums.get(track);
   const id = track?.albumId;
   if (!id) return undefined;
   return albumIndex(fullAlbums ?? library.albums).get(id) ?? albumIndex(albums).get(id);
@@ -1090,12 +1356,13 @@ document.addEventListener("click", (event) => {
 }, true);
 window.addEventListener("resize", fit);
 
-async function request<T>(url: string, body?: unknown): Promise<T> {
+async function request<T>(url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const response = await fetch(
     url,
     body === undefined
-      ? {}
+      ? { signal }
       : {
+          signal,
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
@@ -1156,9 +1423,9 @@ async function loadLibrary(force = false) {
     const needsFull = !libraryReceived || force || state.revision !== libraryRevision || restarted;
     if (needsFull) {
       const lazy = lazyLibraryWanted(Number(state.counts?.tracks ?? 0));
-      const base = !force && !lazyLibraryActive && sourceMode === "local" && library.albums === fullAlbums
+      const base = !force && lazy === lazyLibraryActive && sourceMode === "local" && library.albums === fullAlbums
         ? library : undefined;
-      const next = lazy ? await request<MusicLibrary>("/api/library/summary") : await readLibrary(request, base);
+      const next = await readLibrary(request, base, lazy ? "/api/library/summary" : "/api/library");
       if (frameDisposed || ((!ready || document.hidden) && !force)) return;
       if (stateVersion !== libraryStateVersion || boot?.active) {
         pollTimer = setTimeout(() => void loadLibrary(), 800);
@@ -1274,14 +1541,11 @@ async function attachLiteTracks(target: MusicLibrary): Promise<void> {
     offset += page.tracks?.length ?? 0;
     if (!page.tracks?.length || offset >= page.total) break;
   }
-  const trackCollator = new Intl.Collator("zh-CN", { numeric: true });
   for (const album of target.albums) {
     if (attachKeepsHydrated(album)) continue;
     const tracks = byAlbum.get(album.id);
-    album.tracks = (tracks ?? []).sort((a, b) =>
-      (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
-      (a.trackNumber ?? 9999) - (b.trackNumber ?? 9999) ||
-      trackCollator.compare(a.title, b.title));
+    // Server pages preserve the canonical album order, including disc numbers.
+    album.tracks = tracks ?? [];
     album.trackCount = album.tracks.length;
   }
   invalidateTracks(target.albums);
@@ -1756,7 +2020,7 @@ async function receiveLibrary(next: MusicLibrary, force = false) {
     );
   }
   if (scanFailed) notify(`音乐库扫描失败：${next.scan.error}`);
-  if (scanCompleted) notify(library.scan.stopped ? "扫描已终止，已扫到的曲目已保留。" : "音乐库扫描完成，专辑架已更新。");
+  if (scanCompleted) notify(library.scan.stopped ? "扫描已暂停，已扫到的曲目已保留。" : "音乐库扫描完成，专辑架已更新。");
 }
 function albumWithoutCredits(album: MusicAlbum) {
   const { producers: _producers, creditsLookup: _lookup, ...detail } = album;
@@ -1782,82 +2046,42 @@ function renderCurrentIntroduction() {
   article.scrollTop = scroll;
   if (hadFocus) document.querySelector<HTMLButtonElement>('#album-tab-content [data-action="introduction-ai"]')?.focus({ preventScroll: true });
 }
-/** 把 QQ 音乐的歌单映射成货架专辑：一个歌单一张卡片。 */
-async function loadQQAlbums(): Promise<{ albums: MusicAlbum[]; genres: MusicGenre[] }> {
+/** 把 QQ 音乐的歌单映射成货架专辑：一个歌单一列，每首歌一张卡片。 */
+async function loadQQAlbums(strict = false) {
   qqSession = await request<QQSession>("/api/online/qq/session");
   if (!qqSession.loggedIn) throw new Error("请先在设置 → 在线账号里登录 QQ 音乐");
   const ownUin = String(qqSession.profile?.uin ?? "");
   const raw = await request<{ data?: { playlist?: Record<string, unknown>[] }; playlist?: Record<string, unknown>[] }>("/api/online/qq/playlists");
+  if (strict && !Array.isArray(raw.data?.playlist ?? raw.playlist)) throw new Error("无法读取 QQ 音乐歌单");
   const list = (raw.data?.playlist ?? raw.playlist ?? []) as Record<string, unknown>[];
   // 只保留自己建的歌单（收藏别人歌单的 uin 不是自己）
   const mine = list.filter((item) => String(item.uin ?? "") === ownUin);
   const favorites = mine.find((item) => Number(item.dirId) === 201);
 
-  const toTrack = (mid: string, title: string, artist: string, album: string, duration: number, albumMid: string, albumId: string) => ({
-    id: `qq-${mid}`,
-    albumId,
-    title,
-    artist,
-    trackNumber: 1,
-    discNumber: 1,
-    duration,
-    format: "ONLINE",
-    lossless: false,
-    browserPlayable: true,
-    audioUrl: `/api/online/qq/stream?mid=${encodeURIComponent(mid)}`,
-    coverUrl: albumMid ? `/api/online/qq/cover?albumMid=${encodeURIComponent(albumMid)}` : "",
-    relativePath: "",
-    _path: "",
-    _common: { album },
-  }) as unknown as MusicAlbum["tracks"][number];
-
-  /** 一首歌就是一张专辑卡：标题用歌名，封面用这首歌的专辑封面。 */
-  const songAlbum = (song: QQSong, lane: string): MusicAlbum => ({
-    id: `${lane}-song-${song.mid}`,
-    title: song.title || song.album || song.mid,
-    artist: song.artist || "QQ 音乐",
-    genreId: lane,
-    coverUrl: song.albumMid ? `/api/online/qq/cover?albumMid=${encodeURIComponent(song.albumMid)}` : "",
-    tracks: [toTrack(song.mid, song.title, song.artist, song.album, song.duration, song.albumMid, `${lane}-song-${song.mid}`)],
-    rawGenres: [],
-    producers: [],
-    description: "",
-    discCount: 1,
-    _root: "qq",
-  }) as unknown as MusicAlbum;
-
+  const addSongs = (songs: Record<string, unknown>[], lane: string) => {
+    for (const song of songs) {
+      const album = onlineAlbum("qq", song, lane);
+      if (album) albums.push(album);
+    }
+  };
   const albums: MusicAlbum[] = [];
   const genres: MusicGenre[] = [];
 
-  const readSongs = async (playlistId: string): Promise<QQSong[]> => {
+  const readSongs = async (playlistId: string): Promise<Record<string, unknown>[]> => {
     const rawDetail = await request<Record<string, unknown>>(`/api/online/qq/playlist/${playlistId}`);
     const response = (rawDetail.response ?? rawDetail.data ?? rawDetail) as Record<string, unknown>;
     const cdlist = (response.cdlist ?? []) as Record<string, unknown>[];
     const body = (cdlist[0] ?? {}) as Record<string, unknown>;
-    const rawSongs = (body.songlist ?? []) as Record<string, unknown>[];
-    return rawSongs.map((song) => ({
-      id: String(song.mid ?? ""),
-      mid: String(song.mid ?? ""),
-      title: String(song.name ?? song.title ?? ""),
-      artist: String(((song.singer as { name?: string }[] | undefined) ?? []).map((item) => item.name).filter(Boolean).join(" / ")),
-      album: String(((song.album as { name?: string } | undefined)?.name) ?? ""),
-      albumMid: String(((song.album as { mid?: string } | undefined)?.mid) ?? ""),
-      cover: "",
-      duration: Number(song.interval ?? 0),
-    })).filter((song) => song.mid);
-  };
-
-  const coverOf = (item: Record<string, unknown>) => {
-    const cover = String(item.picUrl ?? item.bigpicUrl ?? item.logo ?? "");
-    return cover ? `/api/online/qq/cover?src=${encodeURIComponent(cover.startsWith("http") ? cover : `https://y.gtimg.cn/music/photo_new/T002R300x300M000${cover}.jpg`)}` : "";
+    if (strict && !Array.isArray(body.songlist)) throw new Error("部分歌单读取失败，保留原有歌曲");
+    return (body.songlist ?? []) as Record<string, unknown>[];
   };
 
   // 收藏（我喜欢）一列
   if (favorites) {
     const favoriteId = String(favorites.tid ?? "");
-    const songs = favoriteId ? await readSongs(favoriteId).catch(() => [] as QQSong[]) : [];
+    const songs = favoriteId ? await readSongs(favoriteId).catch(error => { if (strict) throw error; return []; }) : [];
     if (songs.length) {
-      for (const song of songs) albums.push(songAlbum(song, "qq-fav"));
+      addSongs(songs, "qq-fav");
       genres.push({ id: "qq-fav", name: "收藏" } as MusicGenre);
     }
   }
@@ -1872,24 +2096,29 @@ async function loadQQAlbums(): Promise<{ albums: MusicAlbum[]; genres: MusicGenr
       if (position >= others.length) return;
       const item = others[position];
       const id = String(item.tid ?? "");
-      const songs = await readSongs(id).catch(() => [] as QQSong[]);
+      const songs = await readSongs(id).catch(error => { if (strict) throw error; return []; });
       if (!songs.length) continue;
       const name = String(item.dirName ?? "歌单");
-      for (const song of songs) albums.push(songAlbum(song, `qq-pl-${id}`));
+      addSongs(songs, `qq-pl-${id}`);
       genres.push({ id: `qq-pl-${id}`, name } as MusicGenre);
     }
   });
   await Promise.all(workers);
 
-  return { albums, genres };
+  const lists = mine.map(item => ({
+    id: String(item.tid), name: String(item.dirName || "歌单"),
+    lane: item === favorites ? "qq-fav" : `qq-pl-${item.tid}`,
+  })).filter(item => /^[1-9]\d*$/.test(item.id));
+  return { albums, genres, catalog: searchCatalog("qq", ownUin, lists, albums) };
 }
 
-/** 把网易云歌单映射成货架专辑：一个歌单一张卡片，和 QQ 模式保持一致。 */
-async function loadNeteaseAlbums(): Promise<{ albums: MusicAlbum[]; genres: MusicGenre[] }> {
+/** 把网易云歌单映射成货架专辑：一个歌单一列，每首歌一张卡片，和 QQ 模式保持一致。 */
+async function loadNeteaseAlbums(strict = false) {
   neSession = await request<NeteaseSession>("/api/online/netease/session");
   if (!neSession.loggedIn) throw new Error("请先在设置 → 在线账号里登录网易云音乐");
   const ownUid = String(neSession.profile?.uid ?? "");
   const raw = await request<{ playlist?: NeteasePlaylist[] }>("/api/online/netease/playlists");
+  if (strict && !Array.isArray(raw.playlist)) throw new Error("无法读取网易云歌单");
   const list = raw.playlist ?? [];
   // 与 QQ 模式一致：只读取自己创建的歌单，收藏来的歌单不进入货架。
   const mine = list.filter((item) =>
@@ -1897,50 +2126,24 @@ async function loadNeteaseAlbums(): Promise<{ albums: MusicAlbum[]; genres: Musi
   );
   const favorites = mine.find((item) => Number(item.specialType) === 5);
 
-  const toTrack = (song: NeteaseSong, lane: string) => ({
-    id: `ne-${song.id}`,
-    albumId: `${lane}-song-${song.id}`,
-    title: song.name || "网易云音乐",
-    artist: (song.ar ?? []).map((item) => item.name).filter(Boolean).join(" / ") || "网易云音乐",
-    trackNumber: 1,
-    discNumber: 1,
-    duration: Math.round(Number(song.dt ?? 0) / 1000),
-    format: "ONLINE",
-    lossless: false,
-    browserPlayable: true,
-    audioUrl: `/api/online/netease/stream?id=${encodeURIComponent(String(song.id))}`,
-    coverUrl: song.al?.picUrl ? `/api/online/netease/cover?src=${encodeURIComponent(song.al.picUrl)}` : "",
-    relativePath: "",
-    _path: "",
-    _common: { album: song.al?.name ?? "" },
-  }) as unknown as MusicAlbum["tracks"][number];
-
-  const songAlbum = (song: NeteaseSong, lane: string): MusicAlbum => ({
-    id: `${lane}-song-${song.id}`,
-    title: song.name || song.al?.name || String(song.id),
-    artist: (song.ar ?? []).map((item) => item.name).filter(Boolean).join(" / ") || "网易云音乐",
-    genreId: lane,
-    coverUrl: song.al?.picUrl ? `/api/online/netease/cover?src=${encodeURIComponent(song.al.picUrl)}` : "",
-    tracks: [toTrack(song, lane)],
-    rawGenres: [],
-    producers: [],
-    description: "",
-    discCount: 1,
-    _root: "netease",
-  }) as unknown as MusicAlbum;
-
+  const addSongs = (songs: Record<string, unknown>[], lane: string) => {
+    for (const song of songs) {
+      const album = onlineAlbum("netease", song, lane);
+      if (album) albums.push(album);
+    }
+  };
   const albums: MusicAlbum[] = [];
   const genres: MusicGenre[] = [];
 
-  const readSongs = async (playlistId: string): Promise<NeteaseSong[]> => {
-    const rawDetail = await request<{ playlist?: { tracks?: NeteaseSong[] }; songs?: NeteaseSong[] }>(`/api/online/netease/playlist/${playlistId}`);
+  const readSongs = async (playlistId: string): Promise<Record<string, unknown>[]> => {
+    const rawDetail = await request<{ playlist?: { tracks?: Record<string, unknown>[] }; songs?: Record<string, unknown>[] }>(`/api/online/netease/playlist/${playlistId}`);
     return rawDetail.playlist?.tracks ?? rawDetail.songs ?? [];
   };
 
   if (favorites) {
-    const songs = await readSongs(String(favorites.id)).catch(() => [] as NeteaseSong[]);
+    const songs = await readSongs(String(favorites.id)).catch(error => { if (strict) throw error; return []; });
     if (songs.length) {
-      for (const song of songs) albums.push(songAlbum(song, "ne-fav"));
+      addSongs(songs, "ne-fav");
       genres.push({ id: "ne-fav", name: "我喜欢的音乐" } as MusicGenre);
     }
   }
@@ -1954,35 +2157,111 @@ async function loadNeteaseAlbums(): Promise<{ albums: MusicAlbum[]; genres: Musi
       if (position >= others.length) return;
       const item = others[position];
       const id = String(item.id);
-      const songs = await readSongs(id).catch(() => [] as NeteaseSong[]);
+      const songs = await readSongs(id).catch(error => { if (strict) throw error; return []; });
       if (!songs.length) continue;
       const lane = `ne-pl-${id}`;
-      for (const song of songs) albums.push(songAlbum(song, lane));
+      addSongs(songs, lane);
       genres.push({ id: lane, name: item.name || "歌单" } as MusicGenre);
     }
   });
   await Promise.all(workers);
 
-  return { albums, genres };
+  const lists = mine.map(item => ({
+    id: String(item.id), name: String(item.name || "歌单"),
+    lane: item === favorites ? "ne-fav" : `ne-pl-${item.id}`,
+  })).filter(item => /^[1-9]\d*$/.test(item.id));
+  return { albums, genres, catalog: searchCatalog("netease", ownUid, lists, albums) };
 }
+
+let onlineRevision = 0;
+let refreshingCatalog = false;
+let lastOnlineRefresh = 0;
+
+async function updateOnlineShelf(mode: OnlineMode, nextAlbums: MusicAlbum[], nextGenres: MusicGenre[]) {
+  if (mode === "qq") { qqAlbums = nextAlbums; qqGenres = nextGenres; }
+  else { neAlbums = nextAlbums; neGenres = nextGenres; }
+  library.albums = nextAlbums;
+  library.genres = nextGenres;
+  await applyLibrary();
+  paintScope();
+  // Do not replace the current playing queue or manually scheduled songs.
+  if (!player.state.currentTrack && !player.state.queue.length) applyPlayScopeToQueue();
+}
+
+async function insertSavedTrack(track: OnlineTrack, lane: string, name: string) {
+  if (!catalog) return;
+  const key = track.id.slice(3);
+  const id = `${lane}-song-${key}`;
+  if (library.albums.some(album => album.id === id)) return;
+  const card: MusicAlbum = {
+    id, title: track.title, artist: track.artist, genreId: lane, coverUrl: track.coverUrl,
+    tracks: [{ ...track, albumId: id, get audioUrl() { return track.audioUrl; } }], folder: "", offline: false, rawGenres: [],
+    producers: [], description: "", discCount: 1,
+  };
+  const nextAlbums = [...library.albums];
+  const first = nextAlbums.findIndex(album => album.genreId === lane);
+  nextAlbums.splice(first < 0 ? nextAlbums.length : first, 0, card);
+  const nextGenres = [...library.genres];
+  if (!nextGenres.some(group => group.id === lane)) {
+    if (lane.endsWith("-fav")) nextGenres.unshift({ id: lane, name: lane === "qq-fav" ? "收藏" : "我喜欢的音乐" });
+    else nextGenres.push({ id: lane, name });
+  }
+  onlineRevision++;
+  await updateOnlineShelf(catalog.mode, nextAlbums, nextGenres);
+}
+
+async function refreshCatalog(quiet = false) {
+  const source = catalog;
+  if (!source || refreshingCatalog) return;
+  if (pendingSaves.size || libraryRebuilding || (!navSearchPanel.hidden && quiet)) {
+    if (!quiet) notify("正在更新歌单，请稍后再同步");
+    return;
+  }
+  refreshingCatalog = true;
+  const epoch = sourceEpoch;
+  const revision = onlineRevision;
+  if (!quiet) closeNavSearch();
+  const sync = $<HTMLButtonElement>("#online-sync");
+  sync.disabled = true;
+  lastOnlineRefresh = Date.now();
+  try {
+    const next = source.mode === "qq" ? await loadQQAlbums(true) : await loadNeteaseAlbums(true);
+    if (epoch !== sourceEpoch || source !== catalog) return;
+    if (revision !== onlineRevision || pendingSaves.size || !navSearchPanel.hidden) {
+      if (!quiet) notify("歌单或搜索状态已改变，请再次同步");
+      return;
+    }
+    if (next.catalog.owner !== source.owner) throw new Error("账号已变更，请重新切换音源");
+    if (quiet && (panel || sourcePicker || mode !== "archive" || overview)) return;
+    // Concurrent playlist reads can finish in a different order each time.
+    const order = new Map(next.catalog.lists.map((item, i) => [item.lane, item.lane.endsWith("-fav") ? -1 : i]));
+    next.genres.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+    next.albums.sort((a, b) => (order.get(a.genreId) ?? 0) - (order.get(b.genreId) ?? 0));
+    catalog = next.catalog;
+    await updateOnlineShelf(source.mode, next.albums, next.genres);
+    if (!quiet) notify(`${sourceLabel(source.mode)}已同步 · ${next.catalog.entries.size} 首歌曲`);
+  } catch (error) {
+    if (!quiet && epoch === sourceEpoch) notify("同步失败 · " + (error as Error).message);
+  } finally {
+    refreshingCatalog = false;
+    sync.disabled = false;
+  }
+}
+$("#online-sync").addEventListener("click", () => void refreshCatalog());
+window.addEventListener("focus", () => {
+  if (catalog && mode === "archive" && !overview && !panel && !sourcePicker && Date.now() - lastOnlineRefresh > 60000) void refreshCatalog(true);
+});
 
 /** 切换音源并重建货架。 */
 async function applySource(next: SourceMode, force = false): Promise<void> {
   closeSourcePicker();
-  if (!force && next === sourceMode && next !== "local" && library.albums.length) return;
+  if (!force && next === sourceMode && catalog) return refreshCatalog();
+  closeNavSearch();
   const epoch = ++sourceEpoch;
   if (next === "qq" || next === "netease") {
     try {
-      // 懒加载模式下本地快照只有轻量曲目；在线货架的「本地」列要能直接播放，
-      // 进入在线模式时补一次完整本地快照。
-      if (lazyLibraryActive) {
-        try {
-          const full = await request<MusicLibrary>("/api/library");
-          localAlbums = full.albums;
-          localGenres = full.genres;
-        } catch { /* 取不到就沿用现有快照 */ }
-      }
-      // 先记住本地曲库，再加载在线歌单：本地那一列要用到它。
+      // Keep the lightweight local shelf intact. Online catalogs contain
+      // only their own tracks and must never request the full local library.
       localAlbums ??= library.albums;
       localGenres ??= library.genres;
       const online = next === "qq" ? await loadQQAlbums() : await loadNeteaseAlbums();
@@ -1996,11 +2275,13 @@ async function applySource(next: SourceMode, force = false): Promise<void> {
       }
       library.albums = online.albums;
       library.genres = online.genres;
+      lastOnlineRefresh = Date.now();
+      catalog = online.catalog;
       sourceMode = next;
       rememberSourceMode(next);
       document.documentElement.dataset.rhineSource = next;
       renderSourceBadge();
-      await applyLibrary();
+      await applyLibrary(true);
       if (epoch !== sourceEpoch) return;
       playScope = readPlayScope();
       paintScope();
@@ -2016,7 +2297,7 @@ async function applySource(next: SourceMode, force = false): Promise<void> {
   // 本地快照可能还没拿到（比如启动时直接进了 QQ 模式），先补一次再切。
   if (!localAlbums?.length) {
     try {
-      const next = await request<MusicLibrary>("/api/library");
+      const next = await request<MusicLibrary>(lazyLibraryActive ? "/api/library/summary" : "/api/library");
       if (epoch !== sourceEpoch) return;
       localAlbums = next.albums;
       localGenres = next.genres;
@@ -2031,18 +2312,30 @@ async function applySource(next: SourceMode, force = false): Promise<void> {
   applyShelfFilter(library);
   library.revision = libraryRevision;
   library.sessionId = librarySession;
+  catalog = undefined;
   sourceMode = "local";
   hydratedAlbumIds.clear();
   rememberSourceMode("local");
   document.documentElement.dataset.rhineSource = "local";
   renderSourceBadge();
-  await applyLibrary();
+  await applyLibrary(true);
   playScope = readPlayScope();
   paintScope();
   applyPlayScopeToQueue();
 }
 
 function renderSourceBadge(): void {
+  searchGenre = "";
+  searchMode = readSearchMode();
+  closeNavSearch();
+  navSearch.value = "";
+  navSearch.placeholder = catalog ? "搜索歌曲、歌手、专辑" : "搜索";
+  navSearch.setAttribute("aria-label", catalog ? "搜索" + sourceLabel(catalog.mode) : "搜索音乐库");
+  navSearchPanel.setAttribute("role", catalog ? "region" : "listbox");
+  navSearchPanel.classList.toggle("online-results", !!catalog);
+  navSearchPanel.popover = catalog ? "manual" : null;
+  $("#online-sync").hidden = !catalog;
+  paintOnlineQuality(playerState?.currentTrack);
   document.documentElement.dataset.rhineSource = sourceMode;
   const badge = document.querySelector<HTMLElement>("[data-source-badge]");
   if (badge) {
@@ -2079,7 +2372,7 @@ function openSourcePicker(): void {
             class="${index === pickerIndex ? "is-active" : ""}${item.disabled ? " is-disabled" : ""}"
             ${item.disabled ? "disabled" : ""}>
             <span>${item.label}</span>
-            <small>${item.hint}</small>
+            <small>${item.value === sourceMode && catalog ? "当前音源 · 点击同步歌单" : item.hint}</small>
           </button>`).join("")}
       </div>
       <p class="source-picker-hint">↑ ↓ 选择 · Enter 进入 · Esc 取消</p>
@@ -2171,8 +2464,25 @@ function closeSourcePicker(immediate = false): void {
 
 /** 登录面板：二维码 + 轮询。QQ 与网易云共用一套。 */
 async function refreshOnlineSession(mode: "qq" | "netease"): Promise<void> {
+  const version = ++sessionVersion[mode];
+  let raw: Record<string, unknown> | null = null;
+  // 本地服务或 QQ sidecar 重启期间可能短暂连不上。不要把这种传输失败
+  // 当成“退出登录”，否则设置面板会显示未登录、扫码按钮也像是失效。
+  for (let attempt = 0; attempt < 3 && !raw; attempt++) {
+    try {
+      raw = await request<Record<string, unknown>>(`/api/online/${mode}/session`, undefined, AbortSignal.timeout(25000));
+      if (version !== sessionVersion[mode]) return;
+    } catch {
+      if (attempt < 2) await new Promise((resolve) => window.setTimeout(resolve, 600));
+    }
+  }
+  if (version !== sessionVersion[mode]) return;
+  if (typeof raw?.loggedIn !== "boolean") {
+    sessionHint[mode] = "暂时无法验证登录状态，请稍后重试";
+    return;
+  }
+  sessionHint[mode] = "";
   try {
-    const raw = await request<Record<string, unknown>>(`/api/online/${mode}/session`);
     const profile = (raw.profile ?? {}) as Record<string, unknown>;
     const accounts = (Array.isArray(raw.accounts) ? raw.accounts : [])
       .map((item) => (item ?? {}) as Record<string, unknown>)
@@ -2204,8 +2514,7 @@ async function refreshOnlineSession(mode: "qq" | "netease"): Promise<void> {
       };
     }
   } catch {
-    if (mode === "qq") qqSession = { loggedIn: false, profile: null, accounts: [] };
-    else neSession = { loggedIn: false, profile: null, accounts: [] };
+    // 保留上一次成功读取的会话；服务恢复后下一次刷新会重新校准。
   }
 }
 
@@ -2214,61 +2523,76 @@ function onlineAccountName(mode: "qq" | "netease"): string {
   return neSession.profile?.nickname || neSession.profile?.uid || "网易云音乐";
 }
 
-async function startOnlineLogin(mode: "qq" | "netease"): Promise<void> {
-  const box = document.querySelector<HTMLElement>(`#${mode}-login-box`);
-  const timerRef = mode === "qq" ? qqLoginTimer : neLoginTimer;
+function showLogin(mode: OnlineMode, hint: string, image = "") {
+  const html = hint ? `${image ? `<img src="${esc(image)}" alt="登录二维码" />` : ""}<p class="qq-login-hint" role="status">${esc(hint)}</p>` : "";
+  loginContent[mode] = html;
+  const box = document.getElementById(`${mode}-login-box`);
+  if (box) box.innerHTML = html;
+}
+
+function cancelLogin(mode: OnlineMode) {
+  loginTasks[mode]?.abort();
+  delete loginTasks[mode];
+  showLogin(mode, "");
+}
+
+async function startOnlineLogin(mode: OnlineMode): Promise<void> {
+  cancelLogin(mode);
+  const task = loginTasks[mode] = new AbortController();
+  const { signal } = task;
+  const url = `/api/online/${mode}/session/qr`;
+  const deadline = () => AbortSignal.any([signal, AbortSignal.timeout(35000)]);
+  showLogin(mode, "正在生成二维码…");
   try {
-    const created = await request<{ key: string; image: string }>(`/api/online/${mode}/session/qr`, {});
-    if (mode === "qq") qqQr = created; else neQr = created;
-    if (box) box.innerHTML = `<img src="${created.image}" alt="登录二维码" /><p class="qq-login-hint">用手机 ${mode === "qq" ? "QQ" : "网易云音乐 App"} 扫码登录</p>`;
-    clearInterval(timerRef);
+    const created = await request<{ key: string; image: string }>(url, {}, deadline());
+    if (signal.aborted) return;
+    if (!created.key || !created.image) throw new Error("未获取到二维码");
+    showLogin(mode, `用手机 ${mode === "qq" ? "QQ" : "网易云音乐 App"} 扫码登录`, created.image);
     let failures = 0;
-    const timer = window.setInterval(async () => {
+    const expires = Date.now() + 180000;
+    // Wait for each check to finish before issuing the next one.
+    while (Date.now() < expires) {
+      await new Promise(resolve => window.setTimeout(resolve, 2000));
+      if (signal.aborted) return;
+      let status: { code: number; message?: string };
       try {
-        const status = await request<{ code: number; message?: string }>(`/api/online/${mode}/session/qr?key=${encodeURIComponent(created.key)}`);
+        status = await request(`${url}?key=${encodeURIComponent(created.key)}`, undefined, deadline());
         failures = 0;
-        if (status.code === 200) {
-          clearInterval(timer);
-          await refreshOnlineSession(mode);
-          if (sourceMode === mode) {
-            if (mode === "qq") qqAlbums = null; else neAlbums = null;
-            await applySource(mode, true);
-          }
-          renderSettingsPanel();
-          notify(`${mode === "qq" ? "QQ 音乐" : "网易云音乐"}已登录`);
-          return;
-        }
-        const expired = mode === "qq" ? status.code === 803 || status.code === 800 : status.code === 800;
-        if (expired) {
-          clearInterval(timer);
-          if (box) box.innerHTML = `<p class="qq-login-hint">二维码已失效，点上方「扫码登录」重新生成</p>`;
-          return;
-        }
-        if (status.code === 802 && box) {
-          const hint = box.querySelector(".qq-login-hint");
-          if (hint) hint.textContent = "已扫码，请在手机上确认";
-          return;
-        }
-        if (status.code !== 801) {
-          clearInterval(timer);
-          if (box) box.innerHTML = `<p class="qq-login-hint">登录失败（${status.code}）：${status.message || "请点上方按钮重试"}</p>`;
-        }
       } catch (error) {
-        failures += 1;
-        if (failures >= 3 && box) {
-          clearInterval(timer);
-          box.innerHTML = `<p class="qq-login-hint">扫码检测失败：${(error as Error).message}</p>`;
-        }
+        if (signal.aborted) return;
+        if (++failures >= 3) throw error;
+        continue;
       }
-    }, 2000);
-    if (mode === "qq") qqLoginTimer = timer; else neLoginTimer = timer;
+      if (signal.aborted) return;
+      if (status.code === 200) {
+        showLogin(mode, "正在读取账号…");
+        await refreshOnlineSession(mode);
+        if (signal.aborted) return;
+        showLogin(mode, "");
+        if (sourceMode === mode) {
+          if (mode === "qq") qqAlbums = null; else neAlbums = null;
+          await applySource(mode, true);
+        }
+        if (signal.aborted) return;
+        renderSettingsPanel();
+        notify(`${mode === "qq" ? "QQ 音乐" : "网易云音乐"}已授权`);
+        return;
+      }
+      if (status.code === 800 || status.code === 803) break;
+      if (status.code === 802) showLogin(mode, "已扫码，请在手机上确认", created.image);
+      else if (status.code !== 801) throw new Error(status.message || `扫码失败（${status.code}）`);
+    }
+    showLogin(mode, "二维码已失效，请重新生成");
   } catch (error) {
-    notify((error as Error).message);
+    if (!signal.aborted) showLogin(mode, `登录未完成，点击上方按钮重试（${(error as Error).message}）`);
+  } finally {
+    if (loginTasks[mode] === task) delete loginTasks[mode];
   }
 }
 
 async function switchOnlineAccount(mode: "qq" | "netease", id: string): Promise<void> {
   if (!id) return;
+  cancelLogin(mode);
   try {
     const result = await request<{ loggedIn?: boolean; message?: string }>(`/api/online/${mode}/account/switch`, { id });
     if (result?.loggedIn === false) throw new Error(result.message || "这个账号的登录状态已失效，请重新扫码");
@@ -2288,20 +2612,17 @@ async function switchOnlineAccount(mode: "qq" | "netease", id: string): Promise<
 
 async function logoutOnlineAccount(mode: "qq" | "netease"): Promise<void> {
   try {
-    if (mode === "qq") {
-      window.clearInterval(qqLoginTimer); qqLoginTimer = 0; qqQr = null;
-    } else {
-      window.clearInterval(neLoginTimer); neLoginTimer = 0; neQr = null;
-    }
-    const loginBox = document.querySelector<HTMLElement>(`#${mode}-login-box`);
-    if (loginBox) loginBox.innerHTML = "";
+    cancelLogin(mode);
+    sessionVersion[mode]++;
     await request(`/api/online/${mode}/logout`, {});
+    if (mode === "qq") qqSession = { loggedIn: false, profile: null, accounts: [] };
+    else neSession = { loggedIn: false, profile: null, accounts: [] };
+    sessionHint[mode] = "";
     if (mode === "qq") { qqAlbums = null; qqGenres = null; } else { neAlbums = null; neGenres = null; }
     if (sourceMode === mode) {
       player.stop();
       await applySource("local");
     }
-    await refreshOnlineSession(mode);
     renderSettingsPanel();
     notify(`已退出 ${mode === "qq" ? "QQ 音乐" : "网易云音乐"}，并清除本机保存的账号信息`);
   } catch (error) {
@@ -2337,12 +2658,12 @@ function onlineAccountMarkup(mode: "qq" | "netease"): string {
   const picker = accounts.length > 1
     ? `<label class="online-account-picker"><span>切换账号</span><select id="${mode}-account-select" data-online-switch="${mode}">${accounts.map((account) => `<option value="${esc(account.id)}"${account.id === activeId ? " selected" : ""}>${esc(account.nickname || account.id)}</option>`).join("")}</select></label>`
     : "";
-  return `<div class="online-account-row"><span id="${mode}-login-status">${session.loggedIn ? `已登录：${onlineAccountName(mode)}` : accounts.length ? "已保存账号（未登录）" : "未登录"}</span>${picker}</div><div class="panel-actions"><button class="primary-button" data-action="online-login" data-mode="${mode}">${session.loggedIn ? "添加账号" : `扫码登录 ${label}`}</button><button class="text-button" data-action="online-logout" data-mode="${mode}">退出登录</button></div><small class="online-account-note">${session.loggedIn || accounts.length ? "账号信息只保存在本机；点「退出登录」会清除该平台保存在本机的全部账号信息。" : ""}</small>`;
+  return `<div class="online-account-row"><span id="${mode}-login-status">${session.loggedIn ? `已登录：${esc(onlineAccountName(mode))}${sessionHint[mode] ? "（上次状态）" : ""}` : sessionHint[mode] || (accounts.length ? "已保存账号（未登录）" : "未登录")}</span>${picker}</div><div class="panel-actions"><button class="primary-button" data-action="online-login" data-mode="${mode}">${session.loggedIn ? "添加账号" : `扫码登录 ${label}`}</button><button class="text-button" data-action="online-logout" data-mode="${mode}">退出登录</button></div><small class="online-account-note">${session.loggedIn || accounts.length ? "账号信息只保存在本机；点「退出登录」会清除该平台保存在本机的全部账号信息。" : ""}</small>`;
 }
 
 function onlineSettingsMarkup(): string {
   const section = (mode: "qq" | "netease", label: string, hint: string): string =>
-    `<section class="panel-section" data-settings-group="library" id="${mode}-settings"><h3>${label}</h3><p>${hint}</p><div class="qq-account">${onlineAccountMarkup(mode)}</div><div id="${mode}-login-box" class="qq-login-box"></div></section>`;
+    `<section class="panel-section" data-settings-group="library" id="${mode}-settings"><h3>${label}</h3><p>${hint}</p><div class="qq-account">${onlineAccountMarkup(mode)}</div><div id="${mode}-login-box" class="qq-login-box">${loginContent[mode]}</div></section>`;
   return `${section("qq", "QQ 音乐", "登录后可以读取你的歌单，并在本播放器里播放。")}${section("netease", "网易云音乐", "登录后可以读取你的歌单，并在本播放器里播放。")}`;
 }
 
@@ -2358,14 +2679,14 @@ function orderedGenres(groups: MusicGenre[]): MusicGenre[] {
     })
     .map((entry) => entry.genre);
 }
-async function applyLibrary() {
+async function applyLibrary(restoreSource = false) {
   const hadAlbums = albums.length > 0;
   const previousId = currentAlbum()?.id;
   const previousAlbum = currentAlbum();
-  const previousDetail = JSON.stringify(currentAlbum());
+  const previousDetail = mode === "detail" ? JSON.stringify(previousAlbum) : undefined;
   const previousAlbums = albums;
   const previousGenres = genres;
-  if (library.albums.length) demo = false;
+  if (library.albums.length || catalog) demo = false;
   albums = orderMusicAlbums(demo ? demoAlbums : library.albums, preferences.sortMode);
   overviewUI.setArtists(overviewArtists(albums));
   if (playerState?.currentTrack) {
@@ -2376,15 +2697,15 @@ async function applyLibrary() {
   genres = orderedGenres(demo ? demoGenres : library.genres);
   setMusicAlbums(albums, genres, preferences.sortMode);
   // 首次加载时回到上次退出所在的专辑；之后的库刷新仍以当前专辑为准。
-  const startupAlbumId = !hadAlbums ? preferences.lastAlbumId || "" : "";
-  selected = Math.max(
-    0,
-    records.findIndex((r) => r.id === (previousId ?? (startupAlbumId || undefined))),
-  );
+  const remembered = catalog
+    ? preferences.lastOnlineAlbums?.[albumMemoryKey()] || preferences.lastAlbumId
+    : preferences.lastAlbumId;
+  const targetId = restoreSource || !hadAlbums ? remembered : previousId;
+  selected = Math.max(0, records.findIndex(r => r.id === targetId));
   columnMemory = new Map(
     archiveColumns.map((name, lane) => [
       name,
-      records[columnFiles(lane)[0]]?.id,
+      (catalog && columnFiles(lane).some(index => records[index]?.id === columnMemory.get(name)) ? columnMemory.get(name)! : records[columnFiles(lane)[0]]?.id),
     ]),
   );
   if (records[selected]) {
@@ -2442,9 +2763,22 @@ async function applyLibrary() {
   }
   updateStatus();
 }
+const trackTotals = new WeakMap<MusicAlbum[], number>();
+function trackTotal(items: MusicAlbum[]): number {
+  let tracks = trackTotals.get(items);
+  if (tracks === undefined) {
+    tracks = items.reduce((sum, album) => sum + (album.trackCount ?? album.tracks.length), 0);
+    trackTotals.set(items, tracks);
+  }
+  return tracks;
+}
+function visibleGenreCount(): number {
+  const ids = new Set(library.albums.map(a => a.genreId));
+  return library.genres.filter(g => ids.has(g.id)).length;
+}
 function updateStatus() {
-  const n = library.albums.length,
-    tracks = library.albums.reduce((sum, a) => sum + (a.trackCount ?? a.tracks.length), 0);
+  const n = library.albums.length;
+  const tracks = trackTotal(library.albums);
   $<HTMLButtonElement>('[data-action="overview"]').hidden = !albums.length;
   const label = demoRequested ? `V${appVersion} · 内置演示封面` : !apiAvailable
     ? "本地音乐服务尚未连接"
@@ -2536,9 +2870,19 @@ function updateSelection(navigation?: ArchiveNavigation) {
   // Hidden archive content can prepare its static reels before the reveal.
   if (!animated) syncSelectionMotion();
 }
+function albumMemoryKey() {
+  return catalog ? `${catalog.mode}:${catalog.owner}` : "local";
+}
 function rememberAlbum(albumId: string) {
-  if (!albumId || preferences.lastAlbumId === albumId) return;
-  preferences.lastAlbumId = albumId;
+  if (!albumId) return;
+  if (catalog) {
+    const key = albumMemoryKey();
+    if (preferences.lastOnlineAlbums?.[key] === albumId) return;
+    preferences.lastOnlineAlbums = { ...preferences.lastOnlineAlbums, [key]: albumId };
+  } else {
+    if (preferences.lastAlbumId === albumId) return;
+    preferences.lastAlbumId = albumId;
+  }
   save(preferencesKey, preferences);
 }
 function commitSelection(index: number, navigation?: ArchiveNavigation, keepDetail = false) {
@@ -3256,59 +3600,129 @@ const seekCover = $("#seek-cover") as HTMLImageElement;
 const seekTitle = $("#seek-title") as HTMLElement;
 const seekArtist = $("#seek-artist") as HTMLElement;
 const seekQuality = $("#seek-quality") as HTMLElement;
+const qualityLabel = $("#quality-label");
+const qualitySelect = $<HTMLButtonElement>("#quality-select");
+const qualityMenu = $("#quality-menu");
+function closeQualityMenu(focus = false) {
+  qualityMenu.hidden = true;
+  qualitySelect.setAttribute("aria-expanded", "false");
+  if (focus) qualitySelect.focus({ preventScroll: true });
+}
+function openQualityMenu() {
+  qualityMenu.hidden = false;
+  qualitySelect.setAttribute("aria-expanded", "true");
+  const rect = qualitySelect.getBoundingClientRect();
+  const left = Math.max(10, Math.min(rect.left - 12, innerWidth - qualityMenu.offsetWidth - 10));
+  qualityMenu.style.left = (left - rect.left) + "px";
+  qualityMenu.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus({ preventScroll: true });
+}
+qualitySelect.addEventListener("click", () => qualityMenu.hidden ? openQualityMenu() : closeQualityMenu());
+seekQuality.addEventListener("keydown", event => {
+  event.stopPropagation();
+  if (event.key === "Escape") { closeQualityMenu(true); return; }
+  if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  if (qualityMenu.hidden) { openQualityMenu(); return; }
+  const rows = [...qualityMenu.querySelectorAll("button")];
+  const index = rows.indexOf(document.activeElement as HTMLButtonElement);
+  const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 :
+    (index + (event.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
+  rows[next]?.focus();
+});
+function dismissQualityMenu(event: Event) {
+  if (!qualityMenu.hidden && !seekQuality.contains(event.target as Node)) closeQualityMenu();
+}
+document.addEventListener("pointerdown", dismissQualityMenu, true);
+document.addEventListener("focusin", dismissQualityMenu);
+window.addEventListener("resize", () => closeQualityMenu());
+window.addEventListener("blur", () => closeQualityMenu());
 const onlineQualityByKey = new Map<string, string>();
 const onlineQualityPending = new Set<string>();
-function onlineQualityRef(track?: MusicTrack | null): { key: string; url: string } | null {
-  if (!track || sourceMode === "local") return null;
-  if (sourceMode === "qq" && track.id.startsWith("qq-")) {
-    const mid = track.id.slice(3);
-    return mid ? { key: `qq:${mid}`, url: `/api/online/qq/url?mid=${encodeURIComponent(mid)}` } : null;
-  }
-  if (sourceMode === "netease" && track.id.startsWith("ne-")) {
-    const id = track.id.slice(3);
-    return id ? { key: `ne:${id}`, url: `/api/online/netease/url?id=${encodeURIComponent(id)}` } : null;
-  }
-  return null;
+function rememberQuality(key: string, quality: string) {
+  onlineQualityByKey.set(key, quality);
+  if (onlineQualityByKey.size > 512) onlineQualityByKey.delete(onlineQualityByKey.keys().next().value!);
+}
+function onlineQualityRef(track?: MusicTrack | null, choice?: string) {
+  if (!track || !catalog || !track.audioUrl.startsWith(`/api/online/${catalog.mode}/stream?`)) return null;
+  const mode = catalog.mode;
+  const value = choice ?? onlineQuality[mode];
+  const key = [mode, catalog.owner, track.id, value].join(":");
+  const url = `/api/online/${mode}/url?${mode === "qq" ? "mid" : "id"}=${encodeURIComponent(track.id.slice(3))}&quality=${value}`;
+  return { key, url, mode };
 }
 function requestOnlineQuality(ref: { key: string; url: string }): void {
   if (onlineQualityByKey.has(ref.key) || onlineQualityPending.has(ref.key)) return;
   onlineQualityPending.add(ref.key);
-  void fetch(ref.url, { cache: "no-store" })
-    .then((response) => response.json())
-    .then((data: { quality?: string }) => {
-      if (data.quality) onlineQualityByKey.set(ref.key, data.quality);
-      const current = onlineQualityRef(playerState?.currentTrack);
-      if (current?.key === ref.key && data.quality) seekQuality.textContent = data.quality;
-    })
-    .catch(() => {})
-    .finally(() => onlineQualityPending.delete(ref.key));
+  void request<{quality: string}>(ref.url).then(data => {
+    if (data.quality) rememberQuality(ref.key, data.quality);
+    if (onlineQualityRef(playerState?.currentTrack)?.key === ref.key)
+      qualityLabel.textContent = data.quality || "音质";
+  }).catch(() => {
+    if (onlineQualityRef(playerState?.currentTrack)?.key === ref.key) qualityLabel.textContent = "音质";
+  }).finally(() => onlineQualityPending.delete(ref.key));
 }
 function paintOnlineQuality(track?: MusicTrack | null): void {
   const ref = onlineQualityRef(track);
+  if (!ref || qualitySelect.dataset.mode !== ref.mode) closeQualityMenu();
   seekQuality.hidden = !ref;
-  if (!ref) { seekQuality.textContent = ""; return; }
+  if (!ref) return;
+  if (qualitySelect.dataset.mode !== ref.mode) {
+    qualitySelect.dataset.mode = ref.mode;
+    const order = ref.mode === "qq" ? ["best", "flac", "320", "128", "m4a"] : Object.keys(qualityOptions.netease);
+    qualityMenu.innerHTML = order.map(value =>
+      `<button type="button" role="menuitemradio" tabindex="-1" value="${value}">${esc(qualityOptions[ref.mode][value])}${svg('<path d="m5 12 4 4L19 6"/>')}</button>`
+    ).join("");
+  }
+  for (const button of qualityMenu.querySelectorAll("button"))
+    button.setAttribute("aria-checked", String(button.value === onlineQuality[ref.mode]));
   const known = onlineQualityByKey.get(ref.key);
-  seekQuality.textContent = known ?? "音质…";
+  qualityLabel.textContent = known ?? "音质…";
   if (!known) requestOnlineQuality(ref);
 }
-let prefetchedOnlineKey = "";
+qualityMenu.addEventListener("click", async event => {
+  const button = (event.target as Element).closest("button");
+  if (!button || qualitySelect.disabled) return;
+  closeQualityMenu(true);
+  if (button.getAttribute("aria-checked") === "true") return;
+  const track = player.state.currentTrack;
+  const choice = button.value;
+  const ref = onlineQualityRef(track, choice);
+  const source = catalog;
+  if (!ref || !track || !Object.hasOwn(qualityOptions[ref.mode], choice)) return;
+  qualitySelect.disabled = true;
+  qualityLabel.textContent = "切换中";
+  try {
+    const data = await request<{quality: string; playUrl: string}>(ref.url, undefined, AbortSignal.timeout(25000));
+    if (catalog !== source || player.state.currentTrack?.id !== track.id) return;
+    if (!data.playUrl || !data.quality) throw new Error();
+    onlineQuality[ref.mode] = choice;
+    try { localStorage.setItem("rhine.quality." + ref.mode, choice); } catch { /* session only */ }
+    rememberQuality(ref.key, data.quality);
+    await player.reloadOnlineTrack(track.id);
+    const expected: Record<string, string> = {
+      flac: "SQ", lossless: "SQ", "320": "HQ", exhigh: "HQ",
+      higher: "较高", standard: "标准", "128": "标准", m4a: "标准",
+    };
+    if (player.state.currentTrack?.id === track.id && !player.state.error &&
+        expected[choice] && expected[choice] !== data.quality)
+      notify(`平台当前提供的音质为 ${data.quality}`);
+  } catch {
+    notify("音质切换失败，请稍后重试");
+  } finally {
+    qualitySelect.disabled = false;
+    paintOnlineQuality(player.state.currentTrack);
+  }
+});
 function prefetchOnlineNext(): void {
-  if (!playerState || sourceMode === "local") return;
-  const queue = playerState.queue;
-  const index = playerState.currentIndex;
-  if (index < 0 || queue.length < 2) return;
-  const ref = onlineQualityRef(queue[(index + 1) % queue.length]);
-  if (!ref || ref.key === prefetchedOnlineKey) return;
-  prefetchedOnlineKey = ref.key;
-  void fetch(ref.url, { cache: "no-store" })
-    .then((response) => response.json())
-    .then((data: { quality?: string }) => { if (data.quality) onlineQualityByKey.set(ref.key, data.quality); })
-    .catch(() => {});
+  if (!playerState?.playing || sourceMode === "local") return;
+  const ref = onlineQualityRef(player.upcomingTrack());
+  if (ref) requestOnlineQuality(ref);
 }
 $("#seek-cover-button")?.addEventListener("click", () => openLyricStage());
 $("#seek-locate")?.addEventListener("click", () => {
   const track = playerState?.currentTrack;
-  if (track) revealAlbum(track.albumId, track.id, { reuseOpenAlbum: true });
+  if (track && externalAlbums.has(track)) openLyricStage();
+  else if (track) revealAlbum(track.albumId, track.id, { reuseOpenAlbum: true });
 });
 
 const paintNowPlaying = () => {
@@ -3621,13 +4035,12 @@ function paintQueueWindow() {
   const rows: string[] = [];
   for (let position = start; position < end; position += 1) {
     const queued = state.queue[position];
-    const found = lookupTrack(queued.id);
-    if (!found) continue;
+
     const active = queued.id === currentId;
     rows.push(`<li class="queue-row${active ? " is-active" : ""}" data-queue-id="${esc(queued.id)}">
       <span class="queue-index">${String(position + 1).padStart(2, "0")}</span>
-      <span class="queue-name"><strong>${esc(found.track.title)}</strong><small>${esc(found.album.artist)}</small></span>
-      <span class="queue-time">${time(found.track.duration || 0)}</span>
+      <span class="queue-name"><strong>${esc(queued.title)}</strong><small>${esc(queued.artist)}</small></span>
+      <span class="queue-time">${time(queued.duration || 0)}</span>
       <button type="button" class="queue-remove" data-queue-remove="${esc(queued.id)}" aria-label="从队列移除">×</button>
     </li>`);
   }
@@ -3770,7 +4183,7 @@ function syncMediaSession(state: MusicPlayerState) {
       : null;
     publishMiniCover(album?.coverUrl ?? "");
   }
-  navigator.mediaSession.playbackState = state.playing ? "playing" : "paused";
+  navigator.mediaSession.playbackState = !track ? "none" : state.playing ? "playing" : "paused";
   if (track && state.duration > 0 && Number.isFinite(state.currentTime)) {
     try {
       navigator.mediaSession.setPositionState({
@@ -3820,6 +4233,7 @@ function applyPlayScopeToQueue() {
 const FOLLOW_GRACE_MS = 6000;
 let lastManualBrowseAt = 0;
 let followedAlbumId = "";
+let preserveShelfFor = "";
 let pendingFollowAlbumId: string | null = null;
 function markManualBrowse() {
   lastManualBrowseAt = performance.now();
@@ -3836,7 +4250,12 @@ window.addEventListener("pointerdown", (event) => {
 }, true);
 function followPlaybackAlbum(albumId: string) {
   if (!ready || boot?.active) return;
-  if (currentAlbum()?.id === albumId) return;
+  const visible = currentAlbum();
+  if (visible?.id === albumId) return;
+  // A refreshed queue or another playlist can reference a different card
+  // for the song already on screen. Automatic follow must not move it.
+  if (catalog && visible?.tracks.some(track => track.id === playerState.currentTrack?.id)) return;
+  if (presentation.pendingSelection && records[presentation.pendingSelection.index]?.id === albumId) return;
   const index = records.findIndex((record) => record.id === albumId);
   if (index < 0) return;
   if (presentation.openingOrDetail) {
@@ -3868,24 +4287,26 @@ player.subscribe((state) => {
   const trackChanged = previous?.currentTrack !== state.currentTrack;
   const queueChanged = previous?.queue !== state.queue || previous?.shuffle !== state.shuffle;
   playerState = state;
-  syncSongTransitionControl();
+  if (!previous || previous.songTransitionMode !== state.songTransitionMode || previous.transitionWarning !== state.transitionWarning)
+    syncSongTransitionControl();
+  const statusChanged = !previous || trackChanged || previous.playing !== state.playing || previous.transport !== state.transport;
   const transport = $(".minimal-transport");
-  transport.dataset.backend = state.backend;
-  transport.dataset.transport = state.transport;
+  if (previous?.backend !== state.backend) transport.dataset.backend = state.backend;
+  if (statusChanged) transport.dataset.transport = state.transport;
   transport.dataset.position = String(state.currentTime);
-  transport.dataset.duration = String(state.duration);
+  if (previous?.duration !== state.duration) transport.dataset.duration = String(state.duration);
   const titleVisible = !!state.currentTrack &&
     (state.transport === "playing" || state.transport === "paused" || state.transport === "loading");
-  transportTitleMotion.update(state.currentTrack?.title ?? "", titleVisible);
+  if (statusChanged) transportTitleMotion.update(state.currentTrack?.title ?? "", titleVisible);
   const stageToggle = document.querySelector<HTMLElement>("#lyric-stage-toggle");
-  if (stageToggle) stageToggle.hidden = !state.currentTrack;
+  if (stageToggle && statusChanged) stageToggle.hidden = !state.currentTrack;
   const seekVisible = Boolean(state.currentTrack) && state.duration > 0;
   // Keep the bar up while its scope popup is open, otherwise the popup would
   // vanish mid-selection as soon as playback stopped.
   seekBar.hidden = !seekVisible && scopePop.hidden;
   if (seekVisible && !seekDragging) paintSeek(state.currentTime, state.duration);
-  playPauseButton.setAttribute("aria-pressed", String(state.playing));
-  playPauseButton.setAttribute("aria-label", state.playing ? "暂停" : "播放");
+  if (statusChanged) playPauseButton.setAttribute("aria-pressed", String(state.playing));
+  if (statusChanged) playPauseButton.setAttribute("aria-label", state.playing ? "暂停" : "播放");
   // Volume survives a restart: the player is created from these preferences.
   if (state.volume > 0.001 && Math.abs(state.volume - preferences.volume) > 0.001) {
     preferences.volume = state.volume;
@@ -3896,6 +4317,8 @@ player.subscribe((state) => {
   if (previous?.shuffle !== state.shuffle) paintShuffle();
   if (previous?.repeatMode !== state.repeatMode) paintRepeat();
   if (trackChanged || queueChanged || previous?.playing !== state.playing) paintNowPlaying();
+  else if (previous?.repeatMode !== state.repeatMode) prefetchOnlineNext();
+  if (statusChanged) {
   $("#play-pause").setAttribute("aria-pressed", String(state.playing));
   $("#play-pause").setAttribute(
     "aria-label",
@@ -3904,13 +4327,17 @@ player.subscribe((state) => {
   $("#play-pause").title = state.currentTrack
     ? `${state.playing ? "暂停" : "播放"}：${state.currentTrack.title}`
     : "播放当前专辑";
+  }
   if (state.error && state.error !== lastPlayerError) notify(state.error);
   lastPlayerError = state.error || "";
   if (state.transitionWarning && state.transitionWarning !== lastTransitionWarning && !state.error)
     notify(state.transitionWarning);
   lastTransitionWarning = state.transitionWarning || "";
   if (trackChanged) updatePlayingRows();
-  syncAudioOutputUI();
+  if (!previous || previous.backend !== state.backend || previous.outputDevices !== state.outputDevices ||
+      previous.nativeAvailable !== state.nativeAvailable || previous.outputDeviceId !== state.outputDeviceId ||
+      previous.outputError !== state.outputError || previous.transitionWarning !== state.transitionWarning)
+    syncAudioOutputUI();
   if (lyricStage?.active && state.currentTrack && state.currentTrack.id !== lyricStageTrackId) {
     lyricStageTrackId = state.currentTrack.id;
     openLyricStage();
@@ -3920,7 +4347,9 @@ player.subscribe((state) => {
   if (queueOpen && (queueChanged || trackChanged)) renderQueue();
 
   // 只在"真正开始播放"时跟随：暂停、切歌过程中的中间态都不动货架。
-  const playingAlbumId = state.playing && state.currentTrack ? state.currentTrack.albumId : "";
+  if (state.playing && state.currentTrack?.id !== preserveShelfFor) preserveShelfFor = "";
+  const playingAlbumId = state.playing && state.currentTrack && !preserveShelfFor ? state.currentTrack.albumId : "";
+  if (preserveShelfFor) followedAlbumId = "";
   if (playingAlbumId && playingAlbumId !== followedAlbumId) {
     followedAlbumId = playingAlbumId;
     pendingFollowAlbumId = playingAlbumId;
@@ -3938,27 +4367,41 @@ player.subscribe((state) => {
 });
 
 function audioOutputMarkup() {
-  return `<section class="panel-section" data-settings-group="playback"><h3>音频输出</h3><label class="settings-row"><span>输出方式<small>选择歌曲使用的输出方式</small></span><select id="audio-backend" aria-label="音频输出方式"><option value="browser">浏览器输出</option><option value="coreaudio">Mac 原生 CoreAudio</option></select></label><label class="settings-row" id="audio-device-row"><span>输出设备<small>仅改变本播放器的歌曲输出</small></span><select id="audio-device" aria-label="音频输出设备"></select></label><p id="audio-output-status" role="status"></p><button class="text-button" data-action="refresh-output">刷新输出设备 ↻</button><p>APE、FLAC、WAV 等格式在本机解码；DSF / DFF 在本机转为 PCM 播放，源文件保持不变。原生输出直接连接所选设备；浏览器输出沿用浏览器的声音设备。</p></section>`;
+  return `<section class="panel-section" data-settings-group="playback"><h3>音频输出</h3><label class="settings-row"><span>输出方式<small>选择歌曲使用的输出方式</small></span><select id="audio-backend" aria-label="音频输出方式"><option value="browser">浏览器输出</option><option value="coreaudio">原生输出</option></select></label><label class="settings-row" id="audio-device-row"><span>输出设备<small>仅改变本播放器的歌曲输出</small></span><select id="audio-device" aria-label="音频输出设备"></select></label><p id="audio-output-status" role="status"></p><button class="text-button" data-action="refresh-output">刷新输出设备 ↻</button><p>浏览器输出沿用系统设置。原生输出可单独指定设备，部分格式需要 FFmpeg 解码。</p></section>`;
 }
 function syncAudioOutputUI() {
   const backend = document.querySelector<HTMLSelectElement>("#audio-backend");
   if (!backend || !playerState) return;
-  backend.value = playerState.backend;
+  backend.options[1].text = windowsOutput ? "WASAPI 共享" : audioOutputsChecked ? "Mac 原生 CoreAudio" : "原生输出";
+  if (windowsOutput && !backend.options[2]) backend.add(new Option("WASAPI 独占", "exclusive"));
+  if (backend.options[2]) backend.options[2].disabled = !playerState.nativeAvailable;
+  const exclusive = windowsOutput && playerState.backend === "coreaudio" && playerState.outputDeviceId.startsWith("exclusive:");
+  backend.value = exclusive ? "exclusive" : playerState.backend;
   backend.disabled = outputBusy || !apiAvailable || demoRequested;
   backend.options[1].disabled = !playerState.nativeAvailable;
   const device = $<HTMLSelectElement>("#audio-device");
   const items = playerState.outputDevices;
-  const key = JSON.stringify(items);
+  const selected = playerState.outputDeviceId.replace(/^exclusive:/, "");
+  const missing = selected !== "default" && !items.some(item => item.id === selected);
+  const key = JSON.stringify([items, missing ? selected : null]);
   if (device.dataset.devices !== key) {
     device.innerHTML = items.map((item) => `<option value="${esc(item.id)}">${esc(item.name)}</option>`).join("");
+    // A disconnected pinned device must not masquerade as system default.
+    // Otherwise choosing "default" again does not even fire a change event.
+    if (missing) {
+      const unavailable = new Option("已选设备暂不可用", selected);
+      unavailable.disabled = true;
+      device.add(unavailable);
+    }
     device.dataset.devices = key;
   }
-  device.value = playerState.outputDeviceId;
+  device.value = selected;
+  device.title = device.selectedOptions[0]?.text ?? "";
   device.disabled = outputBusy || playerState.backend !== "coreaudio";
   $("#audio-device-row").hidden = playerState.backend !== "coreaudio";
   $("#audio-output-status").textContent = demoRequested ? "演示模式只展示封面；请通过音乐播放器启动器使用音频输出。" :
     !apiAvailable ? "请通过音乐播放器启动器连接本机音频服务。" : outputBusy ? "正在连接音频输出…" :
-    playerState.outputError || playerState.transitionWarning || outputStatus;
+    playerState.outputError || playerState.transitionWarning || (exclusive ? "独占播放期间，其他应用可能无法使用此设备。" : outputStatus);
   $<HTMLButtonElement>('[data-action="refresh-output"]').disabled = outputBusy || !apiAvailable || demoRequested;
 }
 async function refreshAudioOutputs(restore = false) {
@@ -3967,11 +4410,13 @@ async function refreshAudioOutputs(restore = false) {
   try {
     const capabilities = await player.refreshOutputs();
     audioOutputsChecked = true;
-    outputStatus = capabilities.decoderAvailable ? capabilities.nativeAvailable ?
+    windowsOutput = capabilities.nativeDriver === "wasapi";
+    outputStatus = windowsOutput ? (capabilities.nativeAvailable ? "WASAPI 已就绪。共享模式可与其他应用同时播放。" : "原生输出暂不可用。") :
+      capabilities.decoderAvailable ? capabilities.nativeAvailable ?
       "本机解码与 CoreAudio 已就绪。" : "本机解码已就绪；原生输出暂不可用。" :
       "未检测到 FFmpeg，当前仅可播放浏览器支持的格式。";
     if (restore && preferences.audioBackend === "coreaudio")
-      await player.setBackend("coreaudio", preferences.outputDeviceId);
+      await player.setBackend("coreaudio", preferences.outputDeviceId, capabilities);
   } catch (error) { outputStatus = (error as Error).message; }
   finally { outputBusy = false; syncAudioOutputUI(); }
 }
@@ -3984,7 +4429,7 @@ async function changeAudioOutput(backend: "browser" | "coreaudio", deviceId: str
     preferences.audioBackend = player.state.backend;
     preferences.outputDeviceId = player.state.outputDeviceId;
     savePrefs();
-    outputStatus = backend === "coreaudio" ? "歌曲通过 Mac 原生设备输出。" : "歌曲通过浏览器输出。";
+    outputStatus = player.state.backend === "coreaudio" ? (windowsOutput ? "歌曲通过 WASAPI 共享模式输出。" : "歌曲通过 Mac 原生设备输出。") : "歌曲通过浏览器输出。";
   } catch (error) { outputStatus = (error as Error).message; notify(outputStatus); }
   finally { outputBusy = false; syncAudioOutputUI(); }
 }
@@ -4237,9 +4682,9 @@ function creditsSettingsMarkup() {
 }
 function renderLibraryPanel() {
   $("#library-settings-content").innerHTML =
-    `<section class="panel-section" data-settings-group="library"><h3>文件夹与扫描</h3><label class="field-label" for="music-roots">音乐文件夹<span>每行一个目录</span></label><textarea id="music-roots" rows="3" placeholder="/Users/你的用户名/Music">${esc(library.roots.map((r) => r.path).join("\n"))}</textarea><div class="panel-actions"><button class="primary-button" data-action="scan">保存并扫描</button><button class="text-button" data-action="rescan">重新扫描</button><button class="text-button" data-action="split-folders">自动拆分…</button><button class="text-button" data-action="stop-scan" id="scan-stop" hidden>终止扫描</button><button class="primary-button" data-action="resume-scan" id="scan-resume" hidden>继续扫描</button></div><label class="settings-row"><span>扫描性能<small>解析线程数，越多越快、占用 CPU 越高</small></span><select id="scan-workers" aria-label="扫描性能">${([[1, "省电（1 线程）"], [2, "均衡（2 线程）"], [4, "全力（4 线程）"]] as const)
+    `<section class="panel-section" data-settings-group="library"><h3>文件夹与扫描</h3><label class="field-label" for="music-roots">音乐文件夹<span>每行一个目录</span></label><textarea id="music-roots" rows="3" placeholder="/Users/你的用户名/Music">${esc(library.roots.map((r) => r.path).join("\n"))}</textarea><div class="panel-actions"><button class="primary-button" data-action="scan">保存并扫描</button><button class="text-button" data-action="rescan">检查音乐库</button><button class="text-button" data-action="rebuild-library">完整重建…</button><button class="text-button" data-action="split-folders">自动拆分…</button><button class="text-button" data-action="stop-scan" id="scan-stop" hidden>暂停扫描</button><button class="primary-button" data-action="resume-scan" id="scan-resume" hidden>继续扫描</button></div><label class="settings-row"><span>扫描性能<small>解析线程数，越多越快、占用 CPU 越高</small></span><select id="scan-workers" aria-label="扫描性能">${([[1, "省电（1 线程）"], [2, "均衡（2 线程）"], [4, "全力（4 线程）"]] as const)
       .map(([value, label]) => `<option value="${value}" ${(library.scanWorkers ?? 2) === value ? "selected" : ""}>${label}</option>`)
-      .join("")}</select></label><label class="settings-row"><span>启动时自动扫描<small>开启后启动时检查曲库；索引较新或上次扫描未中断时跳过</small></span><input type="checkbox" id="auto-scan-start" ${library.autoScanOnStart ? "checked" : ""}></label><div id="scan-status" class="scan-status" role="status"></div><progress id="scan-progress" class="scan-progress" max="1" value="0" hidden></progress><div id="scan-diagnostics" class="scan-diagnostics"></div><div class="library-metrics"><div><b id="library-album-count">${library.albums.length}</b><span>专辑</span></div><div><b id="library-track-count">${library.albums.reduce((n, a) => n + a.tracks.length, 0)}</b><span>曲目</span></div><div><b id="library-genre-count">${library.genres.filter((g) => library.albums.some((a) => a.genreId === g.id)).length}</b><span>流派</span></div></div><div class="library-display-note"><h4>文件与封面说明</h4><p>一级文件夹决定流派列。根目录和一级文件夹里的歌每首各占一张卡片，根目录的歌曲单独成列。卡片名优先使用内嵌专辑名，其次是歌名、文件名。从二级目录起，每个文件夹直属的歌曲组成一张同名专辑。</p><p>单曲优先使用内嵌封面，其次是同名图片。文件夹专辑优先使用 cover、folder、front 等封面图，再查找内嵌封面、封面子目录和其他合适图片。缺图时显示文字封面。</p>${!library.albums.length ? '<button data-action="demo" class="text-button">查看演示封面</button>' : ""}</div></section>${polishSettingsMarkup()}${libraryArrangementMarkup()}${genreOrderMarkup()}${introductionSectionMarkup()}${creditsSettingsMarkup()}<section class="panel-section" data-settings-group="library"><h3>分类与资料来源</h3><p>默认按目录分列，支持手动调整专辑分类。歌曲标签和在线资料不会改变分列。</p><button data-action="edit-genres" class="text-button">编辑流派归并规则</button><details id="musicbrainz-settings" class="settings-disclosure"><summary>MusicBrainz 资料补全</summary><p>使用专辑名和歌手名查询流派与制作人员，结果保存在本机；优先保留已有缓存和手动分类，音乐文件不会上传。</p><button data-action="enrich-library" class="text-button">补充缺失的在线资料</button><div id="online-config"><p>正在读取资料库设置…</p></div></details></section>`;
+      .join("")}</select></label><label class="settings-row"><span>运行时自动同步<small>合并文件夹变化后同步，首次同步会核对文件属性。磁盘无法监听时定期检查。</small></span><input type="checkbox" id="watch-library" ${library.watchLibrary ? "checked" : ""}></label><label class="settings-row"><span>启动时自动扫描<small>索引过期或上次扫描中断时检查曲库</small></span><input type="checkbox" id="auto-scan-start" ${library.autoScanOnStart ? "checked" : ""}></label><div id="scan-status" class="scan-status" role="status"></div><progress id="scan-progress" class="scan-progress" max="1" value="0" hidden></progress><div id="scan-diagnostics" class="scan-diagnostics"></div><div class="library-metrics"><div><b id="library-album-count">${library.albums.length}</b><span>专辑</span></div><div><b id="library-track-count">${trackTotal(library.albums)}</b><span>曲目</span></div><div><b id="library-genre-count">${visibleGenreCount()}</b><span>流派</span></div></div><div class="library-display-note"><h4>文件与封面说明</h4><p>一级文件夹决定流派列。根目录和一级文件夹里的歌每首各占一张卡片，根目录的歌曲单独成列。卡片名优先使用内嵌专辑名，其次是歌名、文件名。从二级目录起，每个文件夹直属的歌曲组成一张同名专辑。</p><p>单曲优先使用内嵌封面，其次是同名图片。文件夹专辑优先使用 cover、folder、front 等封面图，再查找内嵌封面、封面子目录和其他合适图片。缺图时显示文字封面。</p>${!library.albums.length ? '<button data-action="demo" class="text-button">查看演示封面</button>' : ""}</div></section>${polishSettingsMarkup()}${libraryArrangementMarkup()}${genreOrderMarkup()}${introductionSectionMarkup()}${creditsSettingsMarkup()}<section class="panel-section" data-settings-group="library"><h3>分类与资料来源</h3><p>默认按目录分列，支持手动调整专辑分类。歌曲标签和在线资料不会改变分列。</p><button data-action="edit-genres" class="text-button">编辑流派归并规则</button><details id="musicbrainz-settings" class="settings-disclosure"><summary>MusicBrainz 资料补全</summary><p>使用专辑名和歌手名查询流派与制作人员，结果保存在本机；优先保留已有缓存和手动分类，音乐文件不会上传。</p><button data-action="enrich-library" class="text-button">补充缺失的在线资料</button><div id="online-config"><p>正在读取资料库设置…</p></div></details></section>`;
   introductionExchange = mountIntroductionExchange($("#introduction-ai"), {
     request,
     context: () => ({
@@ -4284,32 +4729,33 @@ function updateScanStatus() {
   if (syncButton && syncLabel) {
     // 扫描进行中时，这个按钮就是「终止」。
     syncButton.disabled = !!library.scan.stopping;
-    syncLabel.textContent = library.scan.stopping ? "正在终止…" : library.scan.running ? "终止" : "同步";
+    syncLabel.textContent = library.scan.stopping ? "正在暂停…" : library.scan.running ? "暂停" : "同步";
     syncButton.title = library.scan.stopping
       ? "正在停止扫描并收尾"
       : library.scan.running
-        ? "终止当前扫描，已扫到的曲目会保留"
+        ? "暂停当前扫描，已扫到的曲目会保留"
         : "重新扫描音乐文件夹，把新增、删除和改动过的歌曲同步进来";
   }
+  if (!document.getElementById("scan-status")) return;
   const stopButton = document.querySelector<HTMLButtonElement>("#scan-stop");
   if (stopButton) {
     stopButton.hidden = !library.scan.running;
     stopButton.disabled = !!library.scan.stopping;
-    stopButton.textContent = library.scan.stopping ? "正在终止…" : "终止扫描";
+    stopButton.textContent = library.scan.stopping ? "正在暂停…" : "暂停扫描";
   }
-  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-action=scan], [data-action=rescan]")) {
-    button.disabled = !!library.scan.stopping;
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-action=scan], [data-action=rescan], [data-action=rebuild-library]")) {
+    button.disabled = !!library.scan.running || !!library.scan.stopping;
   }
   const resumeButton = document.querySelector<HTMLButtonElement>("#scan-resume");
   if (resumeButton) resumeButton.hidden = !(library.scan.stopped && !library.scan.running);
-  for (const [id, count] of [["library-album-count", library.albums.length], ["library-track-count", library.albums.reduce((n, a) => n + a.tracks.length, 0)], ["library-genre-count", library.genres.filter(g => library.albums.some(a => a.genreId === g.id)).length]] as const) {
+  for (const [id, count] of [["library-album-count", library.albums.length], ["library-track-count", trackTotal(library.albums)], ["library-genre-count", visibleGenreCount()]] as const) {
     const metric = document.getElementById(id);
     if (metric) metric.textContent = String(count);
   }
   const el = document.querySelector("#scan-status");
   if (el)
     el.textContent = library.scan.stopping
-      ? "正在终止扫描…"
+      ? "正在暂停扫描…"
       : library.scan.running
       ? (() => {
           const progress = library.scan.progress;
@@ -4318,7 +4764,7 @@ function updateScanStatus() {
           return `正在扫描 · 已读 ${progress.done} / ${progress.total} 首`;
         })()
       : library.scan.stopped
-        ? `扫描已终止 · 曲库中已有 ${library.albums.reduce((n, a) => n + a.tracks.length, 0)} 首，点「继续扫描」接着补剩下的`
+        ? `扫描已暂停 · 曲库中已有 ${trackTotal(library.albums)} 首，点「继续扫描」接着补剩下的`
       : library.scan.error ||
         library.roots
           .filter((r) => r.status === "offline")
@@ -4413,7 +4859,7 @@ function renderScanDiagnostics() {
     if (row.status === "offline") {
       lines.push(`<p class="scan-diag-bad">读取失败：${esc(row.error || "未知错误")}${row.code ? `（${esc(row.code)}）` : ""}</p>`);
     } else if (row.aborted) {
-      lines.push(`<p class="scan-diag-more">扫描已终止，保留上次结果。</p>`);
+      lines.push(`<p class="scan-diag-more">扫描已暂停，保留上次结果。</p>`);
     }
     const shownSkipped = skipped.slice(0, 8);
     if (shownSkipped.length)
@@ -4442,6 +4888,7 @@ function renderSearchPanel() {
       ["album", "专辑"],
       ["playlist", "歌单"],
     ] as const)
+      .filter(([mode]) => !catalog || mode !== "playlist")
       .map(([mode, label]) => `<button type="button" data-search-mode="${mode}" class="${searchMode === mode ? "active" : ""}">${label}</button>`)
       .join("")}</div>${
       searchMode === "playlist"
@@ -4456,14 +4903,16 @@ function renderSearchPanel() {
 let searchGenre = "";
 /** 单曲 / 专辑 / 歌单三种浏览方式，互不影响货架。 */
 type SearchMode = "song" | "album" | "playlist";
-let searchMode: SearchMode = (() => {
+function readSearchMode(): SearchMode {
   try {
-    const saved = localStorage.getItem("rhine.searchMode");
+    const saved = localStorage.getItem(catalog ? "rhine.onlineSearchMode" : "rhine.searchMode");
+    if (catalog && saved === "playlist") return "song";
     return saved === "album" || saved === "playlist" ? saved : "song";
   } catch {
     return "song";
   }
-})();
+}
+let searchMode: SearchMode = readSearchMode();
 
 let playlistCache: Playlist[] = [];
 let playlistLoaded = false;
@@ -4685,7 +5134,7 @@ function renderSearchResults(animate = true, quiet = false) {
     const shown = hits.slice(0, SEARCH_RENDER_LIMIT);
     const rows = shown.map(
       ({ album, track }, index) =>
-        `<div class="album-result song-result playlist-addable" style="--i:${Math.min(index, 11)}" data-album="${esc(album.id)}" data-search-track="${esc(track.id)}" role="button" tabindex="0" aria-label="定位歌曲 ${esc(track.title)}"><span class="result-index">#${index + 1}</span><span class="result-cover">${cover(album)}</span><span class="result-copy"><strong>${esc(track.title)}</strong><small>${esc(track.artist)} · ${esc(genreName(album.genreId))}</small></span><em>歌曲</em><button type="button" class="library-add-track" data-add-to-playlist="${esc(track.id)}" title="加入歌单" aria-label="把 ${esc(track.title)} 加入歌单">＋</button><i>↗</i></div>`,
+        `<div class="album-result song-result${catalog ? "" : " playlist-addable"}" style="--i:${Math.min(index, 11)}" data-album="${esc(album.id)}" data-search-track="${esc(track.id)}" role="button" tabindex="0" aria-label="定位歌曲 ${esc(track.title)}"><span class="result-index">#${index + 1}</span><span class="result-cover">${cover(album)}</span><span class="result-copy"><strong>${esc(track.title)}</strong><small>${esc(track.artist)} · ${esc(genreName(album.genreId))}</small></span><em>歌曲</em>${catalog ? "" : `<button type="button" class="library-add-track" data-add-to-playlist="${esc(track.id)}" title="加入歌单" aria-label="把 ${esc(track.title)} 加入歌单">＋</button>`}<i>↗</i></div>`,
     );
     html = rows.length
       ? rows.join("") + searchLimitNote(hits.length, shown.length)
@@ -5026,12 +5475,55 @@ function renderDisplaySettings() {
     `<section class="panel-section" data-settings-group="appearance"><h3>外观</h3><div class="theme-cards">${(["day", "night"] as Theme[]).map((t) => `<button data-theme="${t}" aria-pressed="${preferences.theme === t}" class="${t}"><i></i><strong>${themeNames[t]}</strong><span>${t === "day" ? "暖色玻璃与清透封面" : "极简星空与透光白卡"}</span></button>`).join("")}</div></section>
     ${lyricsSettingsMarkup()}
     ${qualityMarkup(renderQuality, true)}
-    <section class="panel-section" data-settings-group="appearance"><h3>显示与动画</h3><label class="settings-row"><span>所有比例使用歌手网格<small>开启后所有窗口均使用歌手网格；关闭时仅竖屏使用</small></span><input type="checkbox" id="artist-grid-all-ratios" aria-label="所有比例使用歌手网格" ${preferences.artistGridAllRatios ? "checked" : ""}></label><label class="settings-row"><span>减少动态效果<small>简化镜头、文字与页签动画</small></span><input type="checkbox" id="reduced-motion" ${preferences.reduced ? "checked" : ""}></label><label class="settings-row"><span>界面动效速度<small>同步调整专辑、镜头、文字和光带；不改变歌曲播放速度</small></span><select id="motion-speed" aria-label="界面动效速度">${[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3].map(speed => `<option value="${speed}" ${preferences.motionSpeed === speed ? "selected" : ""}>${speed}×</option>`).join("")}${![0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3].includes(preferences.motionSpeed) ? `<option value="${preferences.motionSpeed}" selected>${preferences.motionSpeed}×</option>` : ""}</select></label><label class="settings-row"><span>最大帧率<small>限制场景重绘频率，不跟随显示器刷新率</small></span><select id="fps-limit" aria-label="最大帧率">${([60, 120, 144] as const).map(fps => `<option value="${fps}" ${preferences.fpsLimit === fps ? "selected" : ""}>${fps} Hz</option>`).join("")}</select></label><button class="text-button" data-action="fullscreen">切换全屏</button><button class="text-button" data-action="replay-boot">重播开场</button></section>
+    <section class="panel-section" data-settings-group="appearance"><h3>显示与动画</h3><label class="settings-row"><span>所有比例使用歌手网格<small>开启后所有窗口均使用歌手网格；关闭时仅竖屏使用</small></span><input type="checkbox" id="artist-grid-all-ratios" aria-label="所有比例使用歌手网格" ${preferences.artistGridAllRatios ? "checked" : ""}></label><label class="settings-row"><span>界面字号<small>调整播放器文字大小，歌词字号单独设置</small></span><select id="ui-font-size" aria-label="界面字号">${uiFontSizes.map(size => `<option value="${size}"${size === preferences.uiFontSize ? " selected" : ""}>${size}%${size === 100 ? "（默认）" : ""}</option>`).join("")}</select></label><label class="settings-row"><span>减少动态效果<small>简化镜头、文字与页签动画</small></span><input type="checkbox" id="reduced-motion" ${preferences.reduced ? "checked" : ""}></label><label class="settings-row"><span>界面动效速度<small>同步调整专辑、镜头、文字和光带；不改变歌曲播放速度</small></span><select id="motion-speed" aria-label="界面动效速度">${[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3].map(speed => `<option value="${speed}" ${preferences.motionSpeed === speed ? "selected" : ""}>${speed}×</option>`).join("")}${![0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3].includes(preferences.motionSpeed) ? `<option value="${preferences.motionSpeed}" selected>${preferences.motionSpeed}×</option>` : ""}</select></label><label class="settings-row"><span>最大帧率<small>限制场景重绘频率，不跟随显示器刷新率</small></span><select id="fps-limit" aria-label="最大帧率">${([60, 120, 144] as const).map(fps => `<option value="${fps}" ${preferences.fpsLimit === fps ? "selected" : ""}>${fps} Hz</option>`).join("")}</select></label><button class="text-button" data-action="fullscreen">切换全屏</button><button class="text-button" data-action="replay-boot">重播开场</button></section>
     <section class="panel-section" data-settings-group="playback"><h3>播放与声音</h3>
       <label class="settings-row"><span>迷你播放器<small>在桌面右下角显示播放控件。关闭后同时隐藏侧边条，不影响播放。</small></span><input type="checkbox" id="mini-player-enabled" aria-label="迷你播放器" ${preferences.miniPlayerEnabled ? "checked" : ""}></label>
       <label class="settings-row"><span>歌曲音量</span><input type="range" id="volume" aria-label="歌曲音量" min="0" max="100" value="${Math.round(preferences.volume * 100)}"><output id="volume-value" class="settings-volume-value">${Math.round(preferences.volume * 100)}%</output></label><label class="settings-row"><span>歌曲衔接<small>选择切换歌曲时的音量过渡</small></span><select id="song-fade-setting" aria-label="歌曲衔接方式"><option value="fade-out" ${preferences.songTransition === "fade-out" ? "selected" : ""}>淡出但不淡入</option><option value="fade-in-out" ${preferences.songTransition === "fade-in-out" ? "selected" : ""}>淡入淡出</option><option value="gapless" ${preferences.songTransition === "gapless" ? "selected" : ""}>无缝播放</option></select></label><label class="settings-row"><span>右上歌曲衔接按钮<small>显示当前模式，点击切换淡入淡出与无缝播放</small></span><input type="checkbox" id="show-song-transition-control" ${preferences.showSongTransitionControl ? "checked" : ""}></label><label class="settings-row"><span>界面音效<small>玻璃卡片与终端操作</small></span><input type="checkbox" id="sound-setting" ${preferences.sound ? "checked" : ""}></label><label class="settings-row"><span>音效音量</span><input type="range" id="sound-volume" aria-label="音效音量" min="0" max="100" value="${Math.round(preferences.soundVolume * 100)}"><output id="sound-volume-value" class="settings-volume-value">${Math.round(preferences.soundVolume * 100)}%</output></label><label class="settings-row"><span>氛围音乐<small>专辑开始前淡出，停止后淡入</small></span><input type="checkbox" id="bgm-setting" ${preferences.bgm ? "checked" : ""}></label><label class="settings-row"><span>氛围音乐音量</span><input type="range" id="bgm-volume" aria-label="氛围音乐音量" min="0" max="100" value="${Math.round(preferences.bgmVolume * 100)}"><output id="bgm-volume-value" class="settings-volume-value">${Math.round(preferences.bgmVolume * 100)}%</output></label><button class="text-button" data-action="sound-preview">试听界面音效</button><p>界面音效与氛围音乐通过浏览器播放，可分别调节音量。</p></section>
+    <section class="panel-section" data-settings-group="playback">
+      <h3>音量均衡 · ReplayGain</h3>
+      <label class="settings-row"><span>均衡模式<small>按听感响度调整歌曲音量</small></span>
+        <select id="gain-mode" aria-label="均衡模式">
+          <option value="off" ${preferences.gainMode === "off" ? "selected" : ""}>关闭</option>
+          <option value="track" ${preferences.gainMode === "track" ? "selected" : ""}>单曲均衡</option>
+          <option value="album" ${preferences.gainMode === "album" ? "selected" : ""}>专辑均衡</option>
+        </select></label>
+      <div id="gain-options" ${preferences.gainMode === "off" ? "hidden" : ""}>
+        <label class="settings-row"><span>优先均衡<small>没有响度数据时，起播前最多等待 2 秒。关闭时最多等待 0.8 秒。</small></span>
+          <input id="gain-wait" type="checkbox" ${preferences.gainWait ? "checked" : ""}></label>
+        <label class="settings-row"><span>防止削波<small>按采样峰值限制增益</small></span>
+          <input id="gain-protect" type="checkbox" ${preferences.gainProtect ? "checked" : ""}></label>
+        <label class="settings-row"><span>前置增益</span>
+          <input id="gain-preamp" type="range" min="-12" max="12" step="1" value="${preferences.gainPreamp}">
+          <output id="gain-value" for="gain-preamp">${preferences.gainPreamp} dB</output></label>
+      </div>
+      <p>混合歌单推荐单曲均衡。专辑均衡保留本地专辑内的强弱差异，在线歌曲按单曲处理。</p>
+      <p>提前准备队列中的后两首。缺少可用数据时，在线分析会额外读取音频流。若起播时仍未完成，本次保持原音量，下次使用缓存。</p>
+    </section>
     ${audioOutputMarkup()}
-    <details class="panel-section" data-settings-group="about"><summary>关于</summary><p>Rhine Music Windows · V${appVersion}</p><p>Windows 独立衍生版，基于 <a href="https://github.com/RonaldDeng/Rhine-Music-Demo" target="_blank" rel="noopener">RonaldDeng / Rhine-Music-Demo V0.6.1 ↗</a> 与 <a href="https://github.com/LBEILC/RhineLabUI" target="_blank" rel="noopener">LBEILC / RhineLabUI ↗</a>。</p><p>维护：<a href="https://github.com/GR2233" target="_blank" rel="noopener">GR2233 ↗</a> · <a href="https://github.com/GR2233/Rhine-Music-Windows" target="_blank" rel="noopener">项目主页 ↗</a> · <a href="https://github.com/GR2233/Rhine-Music-Windows/issues" target="_blank" rel="noopener">问题反馈 ↗</a></p><p><a href="/licenses/project-mit.txt" target="_blank" rel="noopener">代码 MIT 许可 ↗</a> · <a href="/licenses/project-notice.md" target="_blank" rel="noopener">版权与资源说明 ↗</a> · <a href="https://github.com/GR2233/Rhine-Music-Windows/blob/main/docs/LYRICS.md" target="_blank" rel="noopener">在线歌词来源与许可 ↗</a></p><p>代码采用 MIT 许可；图像、字体、模型、声音及《明日方舟》相关素材的权利归各自权利人，不随 MIT 授权。</p><a href="/?original=1&scene=archive" target="_blank" rel="noopener">打开原版档案界面 ↗</a><p><a href="/fonts/MiSans-license.pdf" target="_blank" rel="noopener">MiSans 字体许可 ↗</a></p></details>`;
+    <section class="panel-section music-about" data-settings-group="about">
+      <h3>Rhine Music Windows <span>V${appVersion}</span></h3>
+      <div class="about-maintainer">
+        <small>Windows 版开发与维护</small>
+        <a class="about-author" href="https://github.com/SkadiGu" target="_blank" rel="noopener">SkadiGu ↗</a>
+        <nav aria-label="项目链接">
+          <a href="https://github.com/SkadiGu/Rhine-Music-Windows" target="_blank" rel="noopener">SkadiGu/Rhine-Music-Windows ↗</a>
+          <a href="https://github.com/SkadiGu/Rhine-Music-Windows/issues" target="_blank" rel="noopener">问题反馈 ↗</a>
+        </nav>
+      </div>
+      <h4>上游项目</h4>
+      <nav aria-label="上游项目">
+        <a href="https://github.com/RonaldDeng/Rhine-Music-Demo" target="_blank" rel="noopener">RonaldDeng / Rhine-Music-Demo V0.6.1 ↗</a>
+        <a href="https://github.com/LBEILC/RhineLabUI" target="_blank" rel="noopener">LBEILC / RhineLabUI ↗</a>
+        <a href="/?original=1&scene=archive" target="_blank" rel="noopener">打开原版档案界面 ↗</a>
+      </nav>
+      <h4>许可与来源</h4>
+      <nav aria-label="许可与来源">
+        <a href="/licenses/project-mit.txt" target="_blank" rel="noopener">代码 MIT 许可 ↗</a>
+        <a href="/licenses/project-notice.md" target="_blank" rel="noopener">版权与资源说明 ↗</a>
+        <a href="https://github.com/SkadiGu/Rhine-Music-Windows/blob/main/docs/LYRICS.md" target="_blank" rel="noopener">在线歌词来源与许可 ↗</a>
+        <a href="/fonts/MiSans-license.pdf" target="_blank" rel="noopener">MiSans 字体许可 ↗</a>
+      </nav>
+    </section>`;
   updateQuality();
   syncAudioOutputUI();
   syncSongTransitionControl();
@@ -5134,7 +5626,7 @@ function renderPolishStatus() {
   if (stop) {
     stop.hidden = !state?.running;
     stop.disabled = !!state?.stopping;
-    stop.textContent = state?.stopping ? "正在终止…" : "终止补全";
+    stop.textContent = state?.stopping ? "正在暂停…" : "终止补全";
   }
   if (progress) {
     const showProgress = !!state?.running || !!online?.running;
@@ -5197,10 +5689,10 @@ async function setScanWorkers(value: number): Promise<void> {
   }
 }
 
-/** 终止当前扫描：服务端保留已扫到的曲目，之后可以继续。 */
+/** 暂停当前扫描：服务端保留已扫到的曲目，之后可以继续。 */
 async function stopScan(): Promise<void> {
   try {
-    notify("正在终止扫描…");
+    notify("正在暂停扫描…");
     await request("/api/library/scan/stop", {});
     await loadLibrary(true);
   } catch (error) {
@@ -5208,7 +5700,7 @@ async function stopScan(): Promise<void> {
   }
 }
 
-async function scan(saveRoots = false) {
+async function scan(saveRoots = false, mode: "quick" | "check" | "rebuild" = "quick") {
   if (scanSubmitting || library.scan.running) return;
   scanSubmitting = true;
   ++libraryStateVersion;
@@ -5219,9 +5711,9 @@ async function scan(saveRoots = false) {
           .map((s) => s.trim())
           .filter(Boolean)
       : undefined;
-    const state = await request<MusicLibraryState>("/api/library/scan?view=state", roots ? { roots } : {});
+    const state = await request<MusicLibraryState>("/api/library/scan?view=state", roots ? { roots, mode: "check" } : { mode });
     ++libraryStateVersion;
-    notify("开始扫描音乐库，已有专辑可以继续浏览。");
+    notify(state.scan.running ? "正在同步音乐库，已有专辑可以继续浏览。" : "音乐库已同步。");
     library.scan = state.scan;
     updateStatus();
     updateScanStatus();
@@ -5325,14 +5817,16 @@ async function queryCredits(one = false, force = false) {
  *  播放范围只约束"自动切下一首"，不该拦下用户主动点的那一首。 */
 function playbackQueueFor(track: MusicTrack | undefined, albumTracks: readonly MusicTrack[]): MusicTrack[] {
   if (sourceMode === "local" && lazyLibraryActive && !liteIndexLoaded) {
-    void ensureLiteIndex();
-    return track ? [track, ...albumTracks] : [...albumTracks];
+    void ensureLiteIndex().then(() => {
+      if (liteIndexLoaded && sourceMode === "local" && playerState.currentTrack?.id === track?.id)
+        applyPlayScopeToQueue();
+    });
+    return track && !albumTracks.includes(track) ? [track, ...albumTracks] : [...albumTracks];
   }
   const scoped = scopedTracks(library.albums, readPlayScope());
   const base: MusicTrack[] = scoped.length ? scoped : [...albumTracks];
   if (!track) return base;
-  if (base.some((item) => item.id === track.id)) return base;
-  return [track, ...base];
+  return queueForSelectedTrack(base, track);
 }
 /** 应用内编辑专辑信息：直接在原地把标题 / 歌手 / 年份变成输入框。 */
 let albumEditOpen = false;
@@ -5696,7 +6190,7 @@ document.addEventListener("click", (e) => {
     searchMode = next === "album" || next === "playlist" ? next : "song";
     activePlaylistId = "";
     try {
-      localStorage.setItem("rhine.searchMode", searchMode);
+      localStorage.setItem(catalog ? "rhine.onlineSearchMode" : "rhine.searchMode", searchMode);
     } catch {
       // preferences are a convenience only
     }
@@ -5751,7 +6245,8 @@ document.addEventListener("click", (e) => {
       break;
     case "locate-playing": {
       const track = playerState.currentTrack;
-      if (track) revealAlbum(track.albumId, track.id, { reuseOpenAlbum: true });
+      if (track && externalAlbums.has(track)) openLyricStage();
+      else if (track) revealAlbum(track.albumId, track.id, { reuseOpenAlbum: true });
       break;
     }
     case "close-panel":
@@ -5771,6 +6266,7 @@ document.addEventListener("click", (e) => {
       effects.play("page-open");
       break;
     case "fullscreen":
+      if (desktopFullscreen("fullscreen")) break;
       void (
         document.fullscreenElement
           ? document.exitFullscreen()
@@ -5800,7 +6296,14 @@ document.addEventListener("click", (e) => {
       toggleSongTransition();
       break;
     case "stop":
-      player.stop();
+      if (lyricStage?.active) closeLyricStage();
+      if (queueOpen) setQueueOpen(false);
+      scopePop.hidden = true;
+      scopeButton.setAttribute("aria-expanded", "false");
+      closeQualityMenu();
+      seekDragging = false;
+      followedAlbumId = preserveShelfFor = "";
+      player.stop({ clearCurrent: true });
       break;
     case "scan":
       void scan(true);
@@ -5839,7 +6342,13 @@ document.addEventListener("click", (e) => {
     case "polish-stop":
       void stopPolish();
       break;
+    case "rebuild-library":
+      if (window.confirm("将重新读取全部音乐文件的标签和封面，大型曲库可能耗时很长。只需同步变化时请使用“检查音乐库”。确定完整重建？"))
+        void scan(false, "rebuild");
+      break;
     case "rescan":
+      void scan(false, "check");
+      break;
     case "sync-library":
       if (library.scan.running) void stopScan();
       else void scan();
@@ -5965,6 +6474,12 @@ document.addEventListener("input", (e) => {
     savePrefs();
   }
   if (el.id === "album-search") renderSearchResults(true, true);
+  if (el.id === "gain-preamp") {
+    preferences.gainPreamp = Number(el.value);
+    $("#gain-value").textContent = el.value + " dB";
+    syncReplayGain();
+    savePrefs();
+  }
   if (el.id === "volume") {
     preferences.volume = Number(el.value) / 100;
     player.setVolume(preferences.volume);
@@ -5985,9 +6500,24 @@ document.addEventListener("toggle", (event) => {
 }, true);
 document.addEventListener("change", (e) => {
   const el = e.target as HTMLInputElement;
+  if (el.id === "gain-mode" || el.id === "gain-protect" || el.id === "gain-wait") {
+    preferences.gainWait = $<HTMLInputElement>("#gain-wait").checked;
+    preferences.gainMode = $<HTMLSelectElement>("#gain-mode").value as typeof preferences.gainMode;
+    preferences.gainProtect = $<HTMLInputElement>("#gain-protect").checked;
+    $("#gain-options").hidden = preferences.gainMode === "off";
+    syncReplayGain();
+    savePrefs();
+    return;
+  }
   const switchMode = el.dataset.onlineSwitch;
   if (switchMode === "qq" || switchMode === "netease") {
     void switchOnlineAccount(switchMode, el.value);
+    return;
+  }
+  if (el.id === "ui-font-size") {
+    applyUiFontSize(Number(el.value));
+    savePrefs();
+    window.dispatchEvent(new Event("resize"));
     return;
   }
   if (el.id === "fps-limit") {
@@ -6024,9 +6554,10 @@ document.addEventListener("change", (e) => {
   }
   if (el.id === "lyrics-highlight-anchor") updateLyricsPreferences({ highlightAnchor: el.value === "top" ? "top" : "center" });
   if (el.id === "audio-backend") {
-    void changeAudioOutput(el.value === "coreaudio" ? "coreaudio" : "browser", playerState.outputDeviceId);
+    const device = $<HTMLSelectElement>("#audio-device").value || "default";
+    void changeAudioOutput(el.value === "browser" ? "browser" : "coreaudio", (el.value === "exclusive" ? "exclusive:" : "") + device);
   }
-  if (el.id === "audio-device") void changeAudioOutput(playerState.backend, el.value);
+  if (el.id === "audio-device") void changeAudioOutput(playerState.backend, (playerState.outputDeviceId.startsWith("exclusive:") ? "exclusive:" : "") + el.value);
   if (el.id === "music-sort" && ["genre", "artist", "album"].includes(el.value)) {
     if (preferences.sortMode === el.value) return;
     preferences.sortMode = el.value as MusicSortMode;
@@ -6036,6 +6567,14 @@ document.addEventListener("change", (e) => {
   }
   if (el.id === "scan-workers") {
     void setScanWorkers(Number(el.value));
+    return;
+  }
+  if (el.id === "watch-library") {
+    const enabled = el.checked;
+    void request("/api/config", { watchLibrary: enabled }).then(() => {
+      library.watchLibrary = enabled;
+      if (enabled) void scan(false, "check");
+    }).catch((error) => { el.checked = !enabled; notify(error.message); });
     return;
   }
   if (el.id === "auto-scan-start") {
@@ -6127,7 +6666,19 @@ document.addEventListener("change", (e) => {
     savePrefs();
   }
 });
+function desktopFullscreen(command: "fullscreen" | "exit-fullscreen"): boolean {
+  const bridge = (window as unknown as { chrome?: { webview?: { postMessage(message: string): void } } }).chrome?.webview;
+  if (!bridge) return false;
+  try { bridge.postMessage("window:" + command); return true; }
+  catch { return false; }
+}
 document.addEventListener("keydown", (e) => {
+  if (e.key === "F11" && !e.repeat && desktopFullscreen("fullscreen")) { e.preventDefault(); return; }
+  if (e.key === "Escape" && document.documentElement.dataset.rhineFullscreen === "true" &&
+      !panel && !lyricStage?.active && !viewer?.isOpen && desktopFullscreen("exit-fullscreen")) {
+    e.preventDefault();
+    return;
+  }
   if (boot?.active) return;
   const nextKey = (e.target as HTMLElement | null)?.closest?.("[data-track-next]");
   if (nextKey && (e.key === "Enter" || e.code === "Space")) {
@@ -6312,13 +6863,24 @@ let desktopStateTimer: number | undefined;
 let desktopEvents: EventSource | undefined;
 let lastDesktopState = "";
 let desktopPublishAt = 0;
+let lastDesktopActivity = "";
 
 function publishDesktopState(force = false) {
   const now = Date.now();
-  if (!force && now - desktopPublishAt < 400) return;
-  desktopPublishAt = now;
   const state = player.state;
   const track = state.currentTrack;
+  const bridge = (window as unknown as { chrome?: { webview?: { postMessage(message: string): void } } }).chrome?.webview;
+  // Deliver start, pause and stop even when the mini-player is disabled or
+  // progress updates are coalesced. No song metadata is needed for this.
+  const activity = state.playing || state.loading
+    ? (track?.audioUrl.startsWith("/api/online/") ? "online" : "local") : "idle";
+  if (activity !== lastDesktopActivity) {
+    lastDesktopActivity = activity;
+    try { bridge?.postMessage("playback:" + activity); } catch { /* Browser only */ }
+    force = true;
+  }
+  if (!force && now - desktopPublishAt < 400) return;
+  desktopPublishAt = now;
   const album = albumForTrack(track) ?? currentAlbum();
   const payload = {
     title: track?.title ?? album?.title ?? "",
@@ -6339,8 +6901,7 @@ function publishDesktopState(force = false) {
   const json = JSON.stringify(payload);
   if (json === lastDesktopState) return;
   lastDesktopState = json;
-  const bridge = (window as unknown as { chrome?: { webview?: { postMessage(message: string): void } } }).chrome?.webview;
-  try { bridge?.postMessage("state:" + json); } catch { /* HTTP fallback below */ }
+  try { if (bridge) { bridge.postMessage("state:" + json); return; } } catch { /* HTTP fallback below */ }
   void fetch("/api/desktop/state", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -6360,11 +6921,7 @@ function prefetchUpcomingLyrics() {
   if (!track || !state.playing) return;
   const remaining = (state.duration || 0) - (state.currentTime || 0);
   if (remaining <= 0 || remaining > 20) return;
-  const queue = state.queue ?? [];
-  if (!queue.length) return;
-  const index = state.currentIndex;
-  if (index < 0) return;
-  const next = queue[(index + 1) % queue.length];
+  const next = player.upcomingTrack();
   if (!next || next.id === track.id || prefetchedLyricsFor === next.id) return;
   prefetchedLyricsFor = next.id;
   void prefetchLyrics(next.id);
@@ -6434,8 +6991,11 @@ function startDesktopBridge() {
 // 窗口最小化时由外壳通知：WebView2 最小化后 document.hidden 仍是 false，
 // 只能靠外壳调这个入口来释放渲染目标。
 let hostHidden = false;
+let hostOccluded = false;
 // 切到其他窗口/全屏应用时只冻结画面；不释放渲染目标，切回来继续原状态。
 (window as unknown as { __rhineWindowOccluded?: (hidden: boolean) => void }).__rhineWindowOccluded = (hidden: boolean) => {
+  hostOccluded = hidden;
+  if (hostHidden) return;
   if (hidden) {
     suspendPage();
     lyricStage?.suspend();
@@ -6447,13 +7007,14 @@ let hostHidden = false;
 };
 (window as unknown as { __rhineWindowHidden?: (hidden: boolean) => void }).__rhineWindowHidden = (hidden: boolean) => {
   hostHidden = hidden;
+  if (!hidden) hostOccluded = false;
   // WebView2 最小化后 document.hidden 可能仍是 false，必须由外壳这一路把
   // 三维舞台和歌词舞台的 rAF 循环真正停掉，否则后台会白算一整个核。
   if (hidden) {
     suspendPage();
     lyricStage?.suspend();
     stopCssMotion();
-    if (scene) scene.releaseRenderTargets();
+    if (ready && scene) scene.releaseRenderTargets();
   } else {
     if (scene) scene.restoreRenderTargets();
     lyricStage?.resume();
@@ -6473,14 +7034,23 @@ document.addEventListener("visibilitychange", () => {
 // 统一在入口拦截：挂起期间只排队不调度，恢复时一次性放行。
 const rafNative = window.requestAnimationFrame.bind(window);
 let rafPaused = false;
-const rafQueue: FrameRequestCallback[] = [];
+// Preserve cancellation while hidden. Previously every paused frame got the
+// same handle (0), so cancelled UI work accumulated until the next restore.
+const cancelNativeRaf = window.cancelAnimationFrame.bind(window);
+const rafQueue = new Map<number, FrameRequestCallback>();
+const resumedRaf = new Map<number, number>();
+let pausedHandle = 0;
 window.requestAnimationFrame = ((callback: FrameRequestCallback): number => {
-  if (rafPaused) {
-    rafQueue.push(callback);
-    return 0;
-  }
-  return rafNative(callback);
+  if (!rafPaused) return rafNative(callback);
+  rafQueue.set(--pausedHandle, callback);
+  return pausedHandle;
 }) as typeof window.requestAnimationFrame;
+window.cancelAnimationFrame = ((handle: number) => {
+  if (handle >= 0) { cancelNativeRaf(handle); return; }
+  rafQueue.delete(handle);
+  const native = resumedRaf.get(handle);
+  if (native !== undefined) { cancelNativeRaf(native); resumedRaf.delete(handle); }
+}) as typeof window.cancelAnimationFrame;
 
 function pauseRaf(): void {
   rafPaused = true;
@@ -6489,8 +7059,14 @@ function pauseRaf(): void {
 function resumeRaf(): void {
   if (!rafPaused) return;
   rafPaused = false;
-  const queued = rafQueue.splice(0);
-  for (const callback of queued) rafNative(callback);
+  for (const [handle, callback] of rafQueue) {
+    resumedRaf.set(handle, rafNative(time => {
+      resumedRaf.delete(handle);
+      if (rafPaused) rafQueue.set(handle, callback);
+      else callback(time);
+    }));
+  }
+  rafQueue.clear();
 }
 
 function markHostIdle(idle: boolean): void {
@@ -6571,6 +7147,7 @@ function frame(ms: number) {
 }
 function resetFrameTiming() {
   textMotionLastFrame = undefined;
+  frameLast = frameAccumulator = 0;
 }
 function suspendPage() {
   frameSuspended = true;
@@ -6582,7 +7159,7 @@ function suspendPage() {
   markHostIdle(true);
 }
 function resumePage() {
-  if (frameDisposed || (document.hidden && !hostHidden)) return;
+  if (frameDisposed || hostHidden || hostOccluded || document.hidden) return;
   frameSuspended = false;
   markHostIdle(false);
   resumeRaf();
@@ -6594,6 +7171,9 @@ function disposePage() {
   if (frameDisposed) return;
   frameDisposed = true;
   suspendPage();
+  rafQueue.clear();
+  for (const id of resumedRaf.values()) cancelNativeRaf(id);
+  resumedRaf.clear();
   clearTimeout(toastTimer);
   clearInterval(desktopStateTimer);
   desktopEvents?.close();
@@ -6614,16 +7194,17 @@ window.addEventListener("pagehide", (event) => {
 window.addEventListener("pageshow", (event) => { if (event.persisted) resumePage(); });
 
 async function start() {
-  await prepareGeneratedCoverFonts();
+  const fonts = prepareGeneratedCoverFonts();
   if (frameDisposed) return;
   // This local application owns its live index. An old archive PWA must not serve stale UI.
   if ("serviceWorker" in navigator) {
     const registrations = await navigator.serviceWorker.getRegistrations();
     await Promise.all(registrations.map((r) => r.unregister()));
   }
-  await loadLibrary(true);
+  await Promise.all([fonts, loadLibrary(true)]);
   if (frameDisposed) return;
   try {
+    const audioReady = preferences.audioBackend === "coreaudio" ? refreshAudioOutputs(true) : undefined;
     fit();
     scene = new ArchiveScene($("#three-scene"));
     scene.setMusicArrayMode(preferences.arrayMode);
@@ -6631,6 +7212,7 @@ async function start() {
     scene.enableSelectionLighting();
     scene.setLightingExperiment(DEFAULT_LIGHTING_PRESET);
     // Font preparation has already completed or reached its fallback deadline.
+    let sceneRecords = records;
     await scene.load(undefined, selected);
     if (frameDisposed) return;
     $("#music-loading small").textContent = "正在准备玻璃材质与专辑封面…";
@@ -6644,14 +7226,19 @@ async function start() {
     scene.setReduced(preferences.reduced);
     await scene.prepareMusicRenderer();
     if (frameDisposed) return;
-    // Browser playback does not need a Swift compiler at startup. A saved
-    // native output is restored after graphics preparation; otherwise discover
-    // native devices only when the user opens the output settings.
-    if (preferences.audioBackend === "coreaudio") {
+    // Native device discovery overlaps scene loading. Browser mode stays lazy.
+    if (audioReady) {
       $("#music-loading small").textContent = "正在连接已选择的音频设备…";
-      await refreshAudioOutputs(true);
+      await audioReady;
     }
     if (frameDisposed) return;
+    // 在线歌单可能在模型、材质或输出设备加载期间替换货架。
+    // 此时 applyLibrary 尚不能刷新场景，显示首帧前对齐最新的专辑和列布局。
+    while (sceneRecords !== records) {
+      sceneRecords = records;
+      await scene.refreshLibrary(selected);
+      if (frameDisposed) return;
+    }
     ready = true;
     $<HTMLButtonElement>('[data-action="overview"]').disabled = false;
     scene.onSelect = (index, cell) => {
@@ -6687,7 +7274,8 @@ async function start() {
     }
     syncSelectionMotion();
     stage.classList.add("theme-motion-ready");
-    if (!document.hidden && !frameDisposed) {
+    if (hostHidden) scene.releaseRenderTargets();
+    if (!hostHidden && !hostOccluded && !document.hidden && !frameDisposed) {
       frameSuspended = false;
       resetFrameTiming();
       frameHandle = requestAnimationFrame(frame);

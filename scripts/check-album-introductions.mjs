@@ -29,7 +29,10 @@ test('matching handles traditional/simplified and bilingual titles but rejects w
 test('public provider needs no MusicBrainz contact and commits only the formal article extract with attribution', async () => {
   const requests = []
   const provider = new AlbumIntroductionProvider({ intervalMs: 0, fetcher: async (url, options) => {
+    // The Windows provider checks QQ before trying the two Wikipedia sources.
+    url = new URL(url)
     requests.push(url)
+    if (url.hostname === 'c.y.qq.com') return response({data:{song:{list:[]}}})
     assert.match(options.headers['User-Agent'], /RhineLocalMusic/)
     if (url.hostname === 'zh.wikipedia.org') return response({ query: { pages: [{ ...page, pageprops: { wikibase_item: 'Q100' } }] } })
     if (url.searchParams.get('ids') === 'Q100') return response({ entities: { Q100: { labels: { en: { value: 'Night Flight' } }, claims: { P175: [claim({ id: 'Q200' })], P577: [claim({ time: '+2001-03-10T00:00:00Z' })] } } } })
@@ -42,19 +45,20 @@ test('public provider needs no MusicBrainz contact and commits only the formal a
   assert.equal(result.descriptionSource.name, '维基百科')
   assert.equal(result.descriptionSource.url, `https://zh.wikipedia.org/wiki/${encodeURIComponent('夜航')}`)
   assert.ok(result.descriptionSource.checkedAt)
-  assert.equal(requests.length, 3)
+  assert.deepEqual(requests.map(url=>url.hostname), ['c.y.qq.com','zh.wikipedia.org','www.wikidata.org','www.wikidata.org'])
+  assert.equal(requests.filter(url=>url.hostname !== 'c.y.qq.com').length, 3)
   assert.ok(requests.every((url) => !decodeURIComponent(url.href).includes('/private/do-not-send')))
   assert.ok(requests.every((url) => !decodeURIComponent(url.href).includes('2001')), 'the release year is checked locally, not transmitted')
 })
 
 test('all sources failing yields error, never a cached not-found or fabricated success', async () => {
-  let calls = 0
-  const provider = new AlbumIntroductionProvider({ intervalMs: 0, fetcher: async () => { calls += 1; throw new Error('fixture connection timeout') } })
+  const hosts = []
+  const provider = new AlbumIntroductionProvider({ intervalMs: 0, fetcher: async url => { hosts.push(new URL(url).hostname); throw new Error('fixture connection timeout') } })
   const result = await provider.lookup(album)
   assert.equal(result.status, 'error')
   assert.match(result.error, /连接失败或超时/)
   assert.equal(result.description, undefined)
-  assert.equal(calls, 2)
+  assert.deepEqual(hosts, ['c.y.qq.com','zh.wikipedia.org','en.wikipedia.org'])
   const throttled = new AlbumIntroductionProvider({ intervalMs: 0, fetcher: async () => ({ ok: false, status: 429 }) })
   assert.equal((await throttled.lookup(album)).status, 'error')
 })

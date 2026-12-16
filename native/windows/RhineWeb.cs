@@ -15,9 +15,9 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 [assembly: System.Reflection.AssemblyProduct("Rhine Music")]
-[assembly: System.Reflection.AssemblyVersion("0.7.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.7.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.7.1")]
+[assembly: System.Reflection.AssemblyVersion("0.8.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.8.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.8.0")]
 
 static class Program
 {
@@ -90,6 +90,8 @@ sealed class MainForm : Form
     string home;
     string dataRoot;
     System.Diagnostics.Process serverProcess;
+    System.Windows.Forms.Timer serverWatch;
+    bool shuttingDown;
     MiniPlayer mini;
     System.Windows.Forms.Timer syncTimer;
 
@@ -157,10 +159,11 @@ sealed class MainForm : Form
                 ShowMini();
                 // 任务栏 / Win+D 等入口不走 MinimizeNow，这里补上同样的停渲染。
                 NotifySuspended(true);
-                    }
-            else
+            }
+            else if (hostMinimized)
             {
-                    }
+                NotifySuspended(false);
+            }
         };
     }
 
@@ -316,6 +319,7 @@ sealed class MainForm : Form
         Log("data = " + dataRoot);
         MigrateLegacyData();
         EnsureServer();
+        StartServerWatch();
         StartMiniSync();
         StartOcclusionWatch();
         InitWebView(Task.Run(() =>
@@ -346,6 +350,7 @@ sealed class MainForm : Form
             var environment = await CoreWebView2Environment.CreateAsync(null, userData, options);
             Log("environment ready, ensuring controller");
             await webView.EnsureCoreWebView2Async(environment);
+            lowMemoryTarget = null;
             Log("controller ready");
             try { BeginInvoke(new Action(LayoutChrome)); } catch { }
 
@@ -354,13 +359,20 @@ sealed class MainForm : Form
             webView.CoreWebView2.NavigationStarting += (sender, args) =>
             {
                 pushedState = null;
+                SetPlaybackActivity("idle");
                 Log("navigating " + args.Uri);
             };
             webView.CoreWebView2.NavigationCompleted += (sender, args) =>
             {
                 Log("nav completed success=" + args.IsSuccess + " status=" + args.WebErrorStatus);
                 if (!args.IsSuccess) ShowLoadError("页面加载失败：" + args.WebErrorStatus);
-                else ProbePage();
+                else {
+                    ProbePage(); NotifyMaximized();
+                    if (WindowState == FormWindowState.Minimized) {
+                        hostMinimized = false;
+                        NotifySuspended(true);
+                    }
+                }
             };
             webView.CoreWebView2.WebMessageReceived += (sender, args) =>
             {
@@ -369,6 +381,16 @@ sealed class MainForm : Form
                 if (message == "mini:on" || message == "mini:off")
                 {
                     SetMiniEnabled(message == "mini:on");
+                    return;
+                }
+                if (message.StartsWith("playback:"))
+                {
+                    SetPlaybackActivity(message.Substring(9));
+                    return;
+                }
+                if (message == "audio:starved" || message == "audio:late" || message == "audio:rerouted")
+                {
+                    Log(message + " minimized=" + hostMinimized + " online=" + (playbackActivity == "online"));
                     return;
                 }
                 if (message.StartsWith("state:"))
@@ -579,9 +601,13 @@ sealed class MainForm : Form
     {
         try
         {
-            using (var client = new WebClient())
+            var request = (HttpWebRequest)WebRequest.Create(Url + "api/health");
+            request.Timeout = 1500;
+            request.ReadWriteTimeout = 1500;
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new System.IO.StreamReader(response.GetResponseStream(), Encoding.UTF8))
             {
-                client.DownloadString(Url + "api/health");
+                reader.ReadToEnd();
                 return true;
             }
         }
@@ -652,6 +678,21 @@ sealed class MainForm : Form
         return "";
     }
 
+    void StartServerWatch()
+    {
+        serverWatch = new System.Windows.Forms.Timer();
+        serverWatch.Interval = 2000;
+        serverWatch.Tick += (s, e) =>
+        {
+            if (shuttingDown) return;
+            if (serverProcess != null && !serverProcess.HasExited) return;
+            if (ServerReady()) return;
+            Log("local server offline, restarting");
+            EnsureServer();
+        };
+        serverWatch.Start();
+    }
+
     void EnsureServer()
     {
         if (ServerReady()) return;
@@ -691,7 +732,11 @@ sealed class MainForm : Form
         info.CreateNoWindow = true;
         info.EnvironmentVariables["MUSIC_DATA_DIR"] = dataDir;
         info.EnvironmentVariables["FFMPEG_PATH"] = ffmpeg;
-        try { serverProcess = System.Diagnostics.Process.Start(info); }
+        try {
+            serverProcess = System.Diagnostics.Process.Start(info);
+            serverProtected = false;
+            UpdateBackgroundPolicy();
+        }
         catch { }
     }
 
@@ -1115,8 +1160,35 @@ sealed class MainForm : Form
         webView.Bounds = new Rectangle(0, 0, Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height));
     }
 
+    bool fullscreen, beforeFullscreenMaximized, beforeFullscreenSystemMaximized;
+    Rectangle beforeFullscreenBounds;
+    void SetFullscreen(bool enabled)
+    {
+        if (enabled == fullscreen || WindowState == FormWindowState.Minimized) return;
+        if (enabled)
+        {
+            var screen = Screen.FromHandle(Handle);
+            beforeFullscreenSystemMaximized = WindowState == FormWindowState.Maximized;
+            beforeFullscreenMaximized = customMaximized;
+            if (beforeFullscreenSystemMaximized) WindowState = FormWindowState.Normal;
+            beforeFullscreenBounds = Bounds;
+            fullscreen = true;
+            ApplyBounds(screen.Bounds);
+        }
+        else
+        {
+            fullscreen = false;
+            ApplyBounds(beforeFullscreenBounds);
+            customMaximized = beforeFullscreenMaximized;
+            if (beforeFullscreenSystemMaximized) WindowState = FormWindowState.Maximized;
+        }
+        normalBounds = Bounds;
+        NotifyMaximized();
+    }
+
     void ToggleMaximize()
     {
+        if (fullscreen) { SetFullscreen(false); return; }
         if (animating) return; // 动画过程中记录的位置会被污染
         if (WindowState == FormWindowState.Maximized)
         {
@@ -1151,16 +1223,61 @@ sealed class MainForm : Form
         }
     }
 
+    bool hostMinimized;
+    string playbackActivity = "idle";
+    bool serverProtected;
+    bool? lowMemoryTarget;
+    [StructLayout(LayoutKind.Sequential)]
+    struct PowerThrottlingState { public uint Version, ControlMask, StateMask; }
+    [DllImport("kernel32.dll")]
+    static extern bool SetProcessInformation(IntPtr process, int type, ref PowerThrottlingState state, int size);
+
+    void SetPlaybackActivity(string activity)
+    {
+        if (activity == playbackActivity || (activity != "online" && activity != "local" && activity != "idle")) return;
+        playbackActivity = activity;
+        UpdateBackgroundPolicy();
+    }
+
+    void UpdateBackgroundPolicy()
+    {
+        // WebView2 Low may page out a live player. Keep the normal memory
+        // policy until playback pauses. Graphics are parked independently.
+        bool low = hostMinimized && playbackActivity == "idle";
+        if (lowMemoryTarget != low && webView != null && webView.CoreWebView2 != null)
+        {
+            try {
+                webView.CoreWebView2.MemoryUsageTargetLevel = low ? CoreWebView2MemoryUsageTargetLevel.Low
+                    : CoreWebView2MemoryUsageTargetLevel.Normal;
+                lowMemoryTarget = low;
+            } catch { /* Older WebView2 runtimes do not expose this setting. */ }
+        }
+
+        // The Node child supplies the encoded bytes but owns no audio session.
+        // Only protect our own broker while streaming in a minimized window.
+        bool protect = hostMinimized && playbackActivity == "online";
+        if (serverProtected == protect || serverProcess == null) return;
+        try {
+            const int ProcessPowerThrottling = 4;
+            const uint ExecutionSpeed = 1;
+            var policy = new PowerThrottlingState { Version = 1, ControlMask = protect ? ExecutionSpeed : 0u };
+            if (!serverProcess.HasExited && SetProcessInformation(serverProcess.Handle, ProcessPowerThrottling,
+                ref policy, Marshal.SizeOf(policy))) serverProtected = protect;
+        } catch (EntryPointNotFoundException) { }
+          catch (InvalidOperationException) { }
+          catch (System.ComponentModel.Win32Exception) { }
+    }
+
     void NotifySuspended(bool suspended)
     {
-        if (webView == null || webView.CoreWebView2 == null) return;
+        if (webView == null || webView.CoreWebView2 == null || hostMinimized == suspended) return;
+        hostMinimized = suspended;
+        var core = webView.CoreWebView2;
+        UpdateBackgroundPolicy();
         try
         {
             string value = suspended ? "true" : "false";
-            webView.CoreWebView2.ExecuteScriptAsync("window.__rhineWindowHidden && window.__rhineWindowHidden(" + value + ")");
-            // 最小化时让渲染进程主动释放缓存（V8 堆、图片/着色器缓存）
-            if (suspended)
-                webView.CoreWebView2.CallDevToolsProtocolMethodAsync("Memory.simulatePressureNotification", "{\"level\":\"critical\"}");
+            core.ExecuteScriptAsync("window.__rhineWindowHidden && window.__rhineWindowHidden(" + value + ")");
         }
         catch { }
     }
@@ -1200,8 +1317,9 @@ sealed class MainForm : Form
         if (webView == null || webView.CoreWebView2 == null) return;
         try
         {
-            string value = customMaximized || WindowState == FormWindowState.Maximized ? "true" : "false";
-            webView.CoreWebView2.ExecuteScriptAsync("window.__rhineWindowState && window.__rhineWindowState(" + value + ")");
+            string value = fullscreen || customMaximized || WindowState == FormWindowState.Maximized ? "true" : "false";
+            webView.CoreWebView2.ExecuteScriptAsync("window.__rhineWindowState && window.__rhineWindowState(" + value +
+                ");document.documentElement.dataset.rhineFullscreen=" + (fullscreen ? "'true'" : "'false'"));
         }
         catch { }
     }
@@ -1436,6 +1554,8 @@ sealed class MainForm : Form
 
     void Cleanup()
     {
+        shuttingDown = true;
+        if (serverWatch != null) serverWatch.Stop();
         if (syncTimer != null) syncTimer.Stop();
         if (mini != null && !mini.IsDisposed) mini.Dispose();
         if (pendingCover != null) { pendingCover.Dispose(); pendingCover = null; }
@@ -1565,6 +1685,8 @@ sealed class MainForm : Form
     /// 解析网页上报的头部度量：window:rects:<高度>|x,y,w,h;x,y,w,h
     void HandleWindowMessage(string body)
     {
+        if (body == "fullscreen") { SetFullscreen(!fullscreen); return; }
+        if (body == "exit-fullscreen") { SetFullscreen(false); return; }
         if (body == "min") { MinimizeNow(); return; }
         if (body == "drag") { StartDrag(HTCAPTION); return; }
         if (body.StartsWith("resize:"))
@@ -1610,6 +1732,7 @@ sealed class MainForm : Form
     /// 所以由网页在按下时通知这里，再交给系统做拖动/缩放循环。
     void StartDrag(int hit)
     {
+        if (fullscreen) return;
         if (hit == HTCAPTION && customMaximized)
         {
             // 和系统行为一致：从最大化状态拖标题栏，先还原成原来的大小
@@ -1653,7 +1776,7 @@ sealed class MainForm : Form
                 return;
             }
         }
-        if (m.Msg == WM_EXITSIZEMOVE && !customMaximized && WindowState == FormWindowState.Normal)
+        if (m.Msg == WM_EXITSIZEMOVE && !fullscreen && !customMaximized && WindowState == FormWindowState.Normal)
         {
             restoreBounds = Bounds;
         }
@@ -1679,7 +1802,8 @@ sealed class MainForm : Form
         if (m.Msg == WM_NCHITTEST)
         {
             base.WndProc(ref m);
-            if ((int)m.Result == HTCLIENT) HandleHitTest(ref m);
+            if (fullscreen) m.Result = (IntPtr)HTCLIENT;
+            else if ((int)m.Result == HTCLIENT) HandleHitTest(ref m);
             return;
         }
         if (m.Msg == 0x0312) // WM_HOTKEY

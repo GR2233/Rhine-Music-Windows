@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { generatedCoverSource } from "./generated-album-cover.ts";
+import { generatedCoverSource, releaseGeneratedCovers } from "./generated-album-cover.ts";
 import type { MusicSelectionLighting } from "./music-lighting";
 import type { ArchiveRecord } from "./data";
 import { MUSIC_COVER, createAlbumPrintMaterial } from "./music-model.ts";
@@ -7,8 +7,8 @@ import { MUSIC_COVER, createAlbumPrintMaterial } from "./music-model.ts";
 // Paper insert inside the thin lid, shared by shelf, selection and viewer.
 export const COVER_SIZE = MUSIC_COVER;
 export type CoverImage = { source: CanvasImageSource; width: number; height: number };
-type DecodedCoverImage = CoverImage & { decodedSize: number; pixels: number };
-type DecodeJob = { url: string; generation: number; size: number; resolve: (image: DecodedCoverImage | undefined) => void; image?: HTMLImageElement };
+type DecodedCoverImage = CoverImage & { decodedSize: number; pixels: number; preview?: boolean };
+type DecodeJob = { url: string; generation: number; size: number; resolve: (image: DecodedCoverImage | undefined) => void; image?: HTMLImageElement; controller?: AbortController };
 export const COVER_PAINT_SIZE = 1024;
 export const COVER_FAST_SIZE = 256;
 // Use the same UV margin at every texture resolution. A fixed two-pixel inset
@@ -93,7 +93,8 @@ export class CoverAtlas {
   private peakDecodes = 0;
   private decodedPixels = 0;
   private readonly maxDecodeConcurrency = 3;
-  private readonly maxDecodedPixels = 8 * 1024 * 1024;
+  private readonly maxDecodedPixels = 4 * 1024 * 1024;
+  private parked = false;
   private readonly slotKeys: (string | undefined)[];
   private readonly recordKeys = new WeakMap<ArchiveRecord, string>();
   private selectedRecord?: ArchiveRecord;
@@ -115,8 +116,10 @@ export class CoverAtlas {
   private readonly paintQueue: { cell: number; record?: ArchiveRecord; key: string }[] = [];
   private readonly priorityCells = new Set<number>();
   private nextCell = 0;
-  private cellClock = 0;
-  private readonly cellLastUsed = new Map<number, number>();
+  // Only unbound cells enter this insertion-ordered eviction list.
+  private readonly freeCells = new Map<number, string>();
+  private readonly slotUsers: Set<number>[] = [];
+  private readonly uploadPosition = new THREE.Vector2();
   private warmedRecords?: readonly unknown[];
   private paintedThisFrame = 0;
   private static readonly PAINTS_PER_FRAME = 3;
@@ -253,7 +256,7 @@ export class CoverAtlas {
     const size = priority ? COVER_PAINT_SIZE : this.tileWidth;
     if (this.decodedImages.has(url)) {
       const cached = this.cachedImage(url);
-      if (!cached || cached.decodedSize >= Math.min(size, Math.max(cached.width, cached.height))) return Promise.resolve(cached);
+      if (!cached || (cached.preview ? !priority : cached.decodedSize >= Math.min(size, Math.max(cached.width, cached.height)))) return Promise.resolve(cached);
     }
     let pending = this.pendingImages.get(url);
     if (pending) {
@@ -276,57 +279,81 @@ export class CoverAtlas {
     return pending;
   }
 
+  private async decodeCover(job: DecodeJob): Promise<DecodedCoverImage | undefined> {
+    // Decoding hundreds of remote originals through <img> also populates the
+    // browser's full-size decoded image cache. Decode shelf thumbnails from
+    // compressed blobs and keep the original URL for the detail/selected cover.
+    if (job.size === this.tileWidth && typeof createImageBitmap === "function" &&
+        /^\/api\/online\/(qq|netease)\/cover\?/.test(job.url)) {
+      const controller = job.controller = new AbortController();
+      try {
+        const response = await fetch(job.url, { signal: controller.signal });
+        if (!response.ok) return undefined;
+        const bitmap = await createImageBitmap(await response.blob(), {
+          resizeWidth: this.tileWidth, resizeQuality: "low",
+        });
+        if (controller.signal.aborted || this.disposed || job.generation !== this.generation) {
+          bitmap.close();
+          return undefined;
+        }
+        return { source: bitmap, width: bitmap.width, height: bitmap.height,
+          pixels: bitmap.width * bitmap.height, decodedSize: this.tileWidth, preview: true };
+      } catch {
+        if (controller.signal.aborted) return undefined;
+        // Unsupported encodings can still use the standard image decoder.
+      }
+    }
+    const image = job.image = new Image();
+    image.crossOrigin = "anonymous";
+    image.src = job.url;
+    await image.decode();
+    if (this.disposed || job.generation !== this.generation) return undefined;
+    // Background slots only retain tile-sized thumbnails. Priority can
+    // upgrade an in-flight source before its canvas is produced.
+    const width = image.naturalWidth,
+      height = image.naturalHeight;
+    const scale = Math.min(1, job.size / Math.max(width, height));
+    const targetWidth = Math.max(1, Math.round(width * scale));
+    const targetHeight = Math.max(1, Math.round(height * scale));
+    // Resize on the decoder/worker side when possible; doing a full-size
+    // drawImage into a 96px canvas on the main thread is what made fast
+    // scrolling stutter even on very fast GPUs.
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bitmap = await createImageBitmap(image, {
+          resizeWidth: targetWidth,
+          resizeHeight: targetHeight,
+          resizeQuality: "low",
+        });
+        return {
+          source: bitmap,
+          width,
+          height,
+          decodedSize: Math.max(bitmap.width, bitmap.height),
+          pixels: bitmap.width * bitmap.height,
+        };
+      } catch { /* fall back to a canvas below */ }
+    }
+    const source = document.createElement("canvas");
+    source.width = targetWidth;
+    source.height = targetHeight;
+    source
+      .getContext("2d")!
+      .drawImage(image, 0, 0, source.width, source.height);
+    return { source, width, height, decodedSize: Math.max(source.width, source.height), pixels: source.width * source.height };
+  }
+
   private pumpDecodes() {
-    while (!this.disposed && this.activeJobs.size < this.maxDecodeConcurrency && this.decodeQueue.length) {
+    while (!this.parked && !this.disposed && this.activeJobs.size < this.maxDecodeConcurrency && this.decodeQueue.length) {
       const job = this.decodeQueue.shift()!;
-      const image = new Image();
-      job.image = image;
       this.activeJobs.add(job);
       this.peakDecodes = Math.max(this.peakDecodes, this.activeJobs.size);
-      image.crossOrigin = "anonymous";
-      image.src = job.url;
-      void image.decode()
-        .then(async () => {
-          if (this.disposed || job.generation !== this.generation) return undefined;
-          // Background slots only retain tile-sized thumbnails. Priority can
-          // upgrade an in-flight source before its canvas is produced.
-          const width = image.naturalWidth,
-            height = image.naturalHeight;
-          const scale = Math.min(1, job.size / Math.max(width, height));
-          const targetWidth = Math.max(1, Math.round(width * scale));
-          const targetHeight = Math.max(1, Math.round(height * scale));
-          // Resize on the decoder/worker side when possible; doing a full-size
-          // drawImage into a 96px canvas on the main thread is what made fast
-          // scrolling stutter even on very fast GPUs.
-          if (typeof createImageBitmap === "function") {
-            try {
-              const bitmap = await createImageBitmap(image, {
-                resizeWidth: targetWidth,
-                resizeHeight: targetHeight,
-                resizeQuality: "low",
-              });
-              return {
-                source: bitmap,
-                width,
-                height,
-                decodedSize: Math.max(bitmap.width, bitmap.height),
-                pixels: bitmap.width * bitmap.height,
-              };
-            } catch { /* fall back to a canvas below */ }
-          }
-          const source = document.createElement("canvas");
-          source.width = targetWidth;
-          source.height = targetHeight;
-          source
-            .getContext("2d")!
-            .drawImage(image, 0, 0, source.width, source.height);
-          return { source, width, height, decodedSize: Math.max(source.width, source.height), pixels: source.width * source.height };
-        })
+      void this.decodeCover(job)
         .catch(() => undefined)
         .then((decoded) => {
-          image.src = "";
+          if (job.image) job.image.src = "";
           this.activeJobs.delete(job);
-          if (!this.disposed && job.generation === this.generation) {
+          if (!this.parked && !this.disposed && job.generation === this.generation) {
             this.decodedPixels -= this.decodedImages.get(job.url)?.pixels ?? 0;
             this.decodedImages.delete(job.url);
             this.decodedImages.set(job.url, decoded);
@@ -385,7 +412,15 @@ export class CoverAtlas {
     // A slot can still remember its old album after its atlas cell has been
     // evicted and handed to another album. Re-bind that slot instead of
     // leaving its UVs pointing at the new album's cover.
-    if (this.slotKeys[slot] === key && (currentCell < 0 || this.cellByKey.get(key) === currentCell)) return;
+    if (currentCell >= 0 && this.slotKeys[slot] === key && this.cellByKey.get(key) === currentCell) return;
+    if (currentCell >= 0) {
+      const users = this.slotUsers[currentCell];
+      users.delete(slot);
+      if (!users.size) {
+        this.freeCells.set(currentCell, this.slotKeys[slot]!);
+        this.priorityCells.delete(currentCell);
+      }
+    }
     this.slotKeys[slot] = key;
     const cell = this.cellFor(key, record);
     this.slotCells[slot] = cell;
@@ -394,6 +429,8 @@ export class CoverAtlas {
       this.coverReady.needsUpdate = true;
       return;
     }
+    this.freeCells.delete(cell);
+    (this.slotUsers[cell] ??= new Set()).add(slot);
     const array = this.coverTile.array as Float32Array;
     const base = slot * 4;
     array[base] = (cell % this.columns) / this.columns;
@@ -423,49 +460,27 @@ export class CoverAtlas {
   /** Reserve (and queue the first paint of) the cell that owns this album. */
   private cellFor(key: string, record: ArchiveRecord | undefined) {
     const existing = this.cellByKey.get(key);
-    if (existing !== undefined) {
-      this.cellLastUsed.set(existing, ++this.cellClock);
-      return existing;
-    }
+    if (existing !== undefined) return existing;
     if (this.nextCell < this.columns * this.rows) {
       const cell = this.nextCell++;
       this.cellByKey.set(key, cell);
-      this.cellLastUsed.set(cell, ++this.cellClock);
+      this.freeCells.set(cell, key);
       this.paintQueue.push({ cell, record, key });
       return cell;
     }
-    // 格子用完了：淘汰最久没被任何槽位引用的那一格。
-    // 之前直接返回 -1，导致大曲库里除选中专辑外的封面全是空白。
-    const inUse = new Set<number>();
-    for (let slot = 0; slot < this.slotCells.length; slot += 1) {
-      const cell = this.slotCells[slot];
-      if (cell >= 0) inUse.add(cell);
-    }
-    let victim = -1;
-    let oldest = Number.POSITIVE_INFINITY;
-    for (const [cell, used] of this.cellLastUsed) {
-      if (inUse.has(cell)) continue;
-      if (used < oldest) { oldest = used; victim = cell; }
-    }
-    if (victim < 0) return -1;
-    for (const [oldKey, cell] of this.cellByKey) {
-      if (cell === victim) this.cellByKey.delete(oldKey);
-    }
+    const oldest = this.freeCells.entries().next().value;
+    if (!oldest) return -1;
+    const [victim, oldKey] = oldest;
+    this.freeCells.delete(victim);
+    this.cellByKey.delete(oldKey);
     this.cellReady.delete(victim);
     this.dirtyCells.delete(victim);
     this.priorityCells.delete(victim);
-    for (let slot = 0; slot < this.slotCells.length; slot += 1) {
-      if (this.slotCells[slot] !== victim) continue;
-      this.slotKeys[slot] = undefined;
-      this.slotCells[slot] = -1;
-      this.coverReady.setX(slot, 0);
-    }
-    this.coverReady.needsUpdate = true;
     for (let index = this.paintQueue.length - 1; index >= 0; index -= 1) {
       if (this.paintQueue[index].cell === victim) this.paintQueue.splice(index, 1);
     }
     this.cellByKey.set(key, victim);
-    this.cellLastUsed.set(victim, ++this.cellClock);
+    this.freeCells.set(victim, key);
     this.paintQueue.push({ cell: victim, record, key });
     return victim;
   }
@@ -504,7 +519,7 @@ export class CoverAtlas {
     };
     if (cached) paint(cached);
     else if (!coverUrl) paint();
-    else void this.loadImage(coverUrl, true).then((image) => paint(image));
+    else void this.loadImage(coverUrl).then((image) => paint(image));
   }
 
   /** A cell reached the GPU: reveal every instance that points at it. */
@@ -512,8 +527,8 @@ export class CoverAtlas {
     this.cellReady.add(cell);
     this.priorityCells.delete(cell);
     let changed = false;
-    for (let slot = 0; slot < this.slotCells.length; slot++) {
-      if (this.slotCells[slot] === cell && this.coverReady.getX(slot) < 0.5) {
+    for (const slot of this.slotUsers[cell] ?? []) {
+      if (this.coverReady.getX(slot) < 0.5) {
         this.coverReady.setX(slot, 1);
         changed = true;
       }
@@ -541,7 +556,7 @@ export class CoverAtlas {
     const generation = this.generation;
     const cached = this.cachedImage(record?.album?.coverUrl);
     const coverUrl = record?.album?.coverUrl;
-    const highReady = Boolean(cached &&
+    const highReady = Boolean(cached && !cached.preview &&
       cached.decodedSize >= Math.min(COVER_PAINT_SIZE, Math.max(cached.width, cached.height)));
     const canvas = highReady ? this.selectedCanvas : this.selectedFastCanvas;
     // 优先用已解码的图；没有的话先用货架上这张专辑自己的格子垫底，
@@ -564,7 +579,11 @@ export class CoverAtlas {
     this.selectedUpgradeTimer = window.setTimeout(() => {
       this.selectedUpgradeTimer = 0;
       if (this.disposed || generation !== this.generation || this.selectedKey !== key) return;
-      void this.loadImage(url, true).then((image) => {
+      void this.loadImage(url, true).then(async (image) => {
+        // Selection can overtake an already resizing shelf thumbnail.
+        if (image && (image.preview || image.decodedSize < Math.min(COVER_PAINT_SIZE, Math.max(image.width, image.height)))
+            && !this.disposed && generation === this.generation && this.selectedKey === key)
+          image = await this.loadImage(url, true);
         if (this.disposed || generation !== this.generation || this.selectedKey !== key) return;
         paintCover(this.selectedCanvas, record, image);
         this.displayCanvas = this.selectedCanvas;
@@ -617,7 +636,7 @@ export class CoverAtlas {
 
   /** Up to 8 × 256² RGBA pixels (2 MiB), instead of re-uploading 108 MiB. */
   flushUploads(renderer: THREE.WebGLRenderer, maxTiles = 1) {
-    if (this.disposed || !this.dirtyCells.size) return 0;
+    if (this.disposed || this.parked || !this.dirtyCells.size) return 0;
     if (!this.gpuInitialized) {
       // Allocate immutable GPU storage without synchronously uploading the
       // full CPU canvas. Subsequent slots arrive through texSubImage2D copies.
@@ -626,12 +645,18 @@ export class CoverAtlas {
       finally { this.atlas.source.dataReady = true; }
     }
     const context = this.uploadCanvas.getContext("2d")!;
-    const destination = new THREE.Vector2();
+    const destination = this.uploadPosition;
     let uploaded = 0;
     const limit = Math.max(1, Math.min(64, Math.floor(maxTiles) || 8));
     const ordered: number[] = [];
-    for (const cell of this.priorityCells) if (this.dirtyCells.has(cell)) ordered.push(cell);
-    for (const cell of this.dirtyCells) if (!this.priorityCells.has(cell)) ordered.push(cell);
+    for (const cell of this.priorityCells) {
+      if (this.dirtyCells.has(cell)) ordered.push(cell);
+      if (ordered.length >= limit) break;
+    }
+    if (ordered.length < limit) for (const cell of this.dirtyCells) {
+      if (!this.priorityCells.has(cell)) ordered.push(cell);
+      if (ordered.length >= limit) break;
+    }
     for (const cell of ordered) {
       if (!this.dirtyCells.has(cell)) continue;
       const x = (cell % this.columns) * this.tileWidth;
@@ -704,11 +729,40 @@ export class CoverAtlas {
     };
   }
 
+  // Keep the painted CPU canvas and cell assignments. Recreating the GPU
+  // texture from it on resume avoids both blank tiles and another 612 decodes.
+  park() {
+    if (this.disposed || this.parked) return;
+    this.parked = true;
+    this.decodedImages.clear();
+    this.decodedPixels = 0;
+    releaseGeneratedCovers();
+    if (this.gpuInitialized) this.atlas.dispose();
+    this.selectedTexture.dispose();
+    this.selectedFastTexture.dispose();
+  }
+
+  resume() {
+    if (this.disposed || !this.parked) return;
+    this.parked = false;
+    if (this.gpuInitialized) {
+      this.atlas.needsUpdate = true;
+      // Upload the full CPU backing once, before any subregion copy.
+      if (this.renderer) this.renderer.initTexture(this.atlas);
+    }
+    this.selectedTexture.needsUpdate = true;
+    this.selectedFastTexture.needsUpdate = true;
+    this.pumpDecodes();
+  }
+
   private cancelDecodes() {
     for (const job of this.decodeQueue.splice(0)) job.resolve(undefined);
-    for (const job of this.activeJobs) { job.resolve(undefined); if (job.image) job.image.src = ""; }
+    for (const job of this.activeJobs) { job.resolve(undefined); job.controller?.abort(); if (job.image) job.image.src = ""; }
     this.pendingImages.clear();
     this.decodeJobs.clear();
+    for (const image of this.decodedImages.values()) {
+      if (image && "close" in image.source && typeof image.source.close === "function") image.source.close();
+    }
     this.decodedImages.clear();
     this.decodedPixels = 0;
   }
@@ -736,7 +790,7 @@ export class CoverAtlas {
     // artwork stays valid: a genre switch shows mostly the same covers and
     // must not re-download and re-decode the whole shelf.
     for (const job of this.decodeQueue.splice(0)) job.resolve(undefined);
-    for (const job of this.activeJobs) { job.resolve(undefined); if (job.image) job.image.src = ""; }
+    for (const job of this.activeJobs) { job.resolve(undefined); job.controller?.abort(); if (job.image) job.image.src = ""; }
     this.pendingImages.clear();
     this.decodeJobs.clear();
     // A full reload invalidates every cell mapping as well.
@@ -745,11 +799,16 @@ export class CoverAtlas {
     this.dirtyCells.clear();
     this.paintQueue.length = 0;
     this.slotCells.fill(-1);
+    this.slotKeys.fill(undefined);
+    this.freeCells.clear();
+    this.slotUsers.length = 0;
+    this.priorityCells.clear();
     this.nextCell = 0;
     this.warmedRecords = undefined;
   }
   dispose() {
     this.disposed = true;
+    window.clearTimeout(this.selectedUpgradeTimer);
     this.generation++;
     this.cancelDecodes();
     this.dirtyCells.clear();

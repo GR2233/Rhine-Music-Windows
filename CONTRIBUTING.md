@@ -4,7 +4,7 @@
 
 ## 反馈问题
 
-请使用 [Issues](https://github.com/GR2233/Rhine-Music-Windows/issues)，并尽量附上：
+请使用 [Issues](https://github.com/SkadiGu/Rhine-Music-Windows/issues)，并尽量附上：
 
 - Windows 版本、WebView2 版本和播放器版本；
 - 复现步骤、预期结果和实际结果；

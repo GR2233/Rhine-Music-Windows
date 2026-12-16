@@ -1,3 +1,4 @@
+import { fetchDirect } from './online-network.mjs'
 import OpenCC from 'opencc-js'
 
 // Independent HTTP adapters; remote service licenses do not relicense lyric text.
@@ -162,7 +163,7 @@ function qqMusicId(mid) {
 async function qqTranslationLrc(songmid) {
   if (!songmid) return ''
   try {
-    const response = await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+    const response = await fetchDirect('https://u.y.qq.com/cgi-bin/musicu.fcg', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -202,10 +203,10 @@ async function neteaseTranslationFor(metadata) {
   const query = encodeURIComponent(`${metadata.title || ''} ${metadata.artist || ''}`.trim())
   if (!query) return ''
   try {
-    const search = await fetch(`https://music.163.com/api/search/get?s=${query}&type=1&limit=5`, { headers, signal: AbortSignal.timeout(3000) })
+    const search = await fetchDirect(`https://music.163.com/api/search/get?s=${query}&type=1&limit=5`, { headers, signal: AbortSignal.timeout(3000) })
     const found = await search.json()
     for (const song of (found?.result?.songs ?? []).slice(0, 3)) {
-      const lyric = await fetch(`https://music.163.com/api/song/lyric?id=${song.id}&lv=-1&tv=-1`, { headers, signal: AbortSignal.timeout(3000) })
+      const lyric = await fetchDirect(`https://music.163.com/api/song/lyric?id=${song.id}&lv=-1&tv=-1`, { headers, signal: AbortSignal.timeout(3000) })
       const data = await lyric.json()
       const text = data?.tlyric?.lyric ?? ''
       if (text.trim()) return text
@@ -223,7 +224,7 @@ async function qqJson(url) {
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const response = await fetch(url, { headers, signal: AbortSignal.timeout(8000) })
+      const response = await fetchDirect(url, { headers, signal: AbortSignal.timeout(8000) })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       return await response.json()
     } catch (error) {

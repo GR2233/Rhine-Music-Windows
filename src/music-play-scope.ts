@@ -44,3 +44,17 @@ export function albumInScope(album: MusicAlbum, scope: readonly string[]): boole
 export function scopedTracks(albums: readonly MusicAlbum[], scope: readonly string[] = readPlayScope()): MusicTrack[] {
   return albums.filter((album) => albumInScope(album, scope)).flatMap((album) => album.tracks ?? []);
 }
+
+/** Online playlists may contain different cards for the same platform song.
+ * Keep the chosen occurrence before MusicPlayer deduplicates by song ID. */
+export function queueForSelectedTrack(base: MusicTrack[], track: MusicTrack): MusicTrack[] {
+  const first = base.findIndex(item => item.id === track.id);
+  if (first < 0) return [track, ...base];
+  if (base[first].albumId === track.albumId || !track.audioUrl.startsWith("/api/online/")) return base;
+  if (base.some(item => item.id === track.id && item.albumId === track.albumId))
+    return base.filter(item => item.id !== track.id || item.albumId === track.albumId);
+  // The selected playlist is outside the active scope, but the song is in it.
+  const queue = base.slice();
+  queue[first] = track;
+  return queue;
+}

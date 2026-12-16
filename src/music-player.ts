@@ -1,9 +1,11 @@
+import { ReplayGain, type GainSettings } from "./music-replaygain.ts";
 import type { MusicTrack } from "./music-types";
 import { normalizeSongTransition, type SongTransitionMode } from "./music-song-transition.ts";
 import { AudioClockSuspended, BrowserGaplessPlayer } from "./music-browser-gapless.ts";
 
 export interface AudioOutputDevice { id: string; name: string }
 export interface AudioCapabilities {
+  nativeDriver?: "wasapi" | "coreaudio";
   decoderAvailable: boolean;
   nativeAvailable: boolean;
   devices: AudioOutputDevice[];
@@ -15,6 +17,7 @@ interface NativeState {
   trackId: string; playing: boolean; currentTime: number; duration: number;
   deviceId: string; endedSerial: number; error?: string;
   nextTrackId?: string; boundarySerial?: number;
+  underruns?: number; lateCallbacks?: number; switches?: number;
 }
 
 export interface MusicPlayerState {
@@ -52,6 +55,7 @@ type Transport = MusicPlayerState["transport"];
 type Fade = { timer: ReturnType<typeof setTimeout>; finish: () => void };
 
 const SONG_FADE_MS = 450;
+const MANUAL_FADE_MS = 140;
 const unit = (value: number) => Math.max(0, Math.min(1, value));
 const seconds = (value: number) =>
   Number.isFinite(value) && value > 0 ? value : 0;
@@ -137,6 +141,8 @@ export class MusicPlayer {
   private nativePreparedId?: string;
   private nativeHandoffId?: string;
   private nativePrepareGeneration = 0;
+  private onlineSeekTimer?: ReturnType<typeof setTimeout>;
+  private seekingOperation?: number;
 
   constructor(
     options: {
@@ -201,25 +207,27 @@ export class MusicPlayer {
     return () => this.listeners.delete(listener);
   }
 
+  private windowsOutput = false;
   async refreshOutputs(): Promise<AudioCapabilities> {
     const response = await fetch("/api/audio/capabilities");
     const capabilities = await response.json() as AudioCapabilities & { error?: string };
     if (!response.ok) throw new Error(capabilities.error || "无法读取音频输出");
     if (!this.disposed) {
+      this.windowsOutput = capabilities.nativeDriver === "wasapi";
       this.value.decoderAvailable = capabilities.decoderAvailable;
       this.value.nativeAvailable = capabilities.nativeAvailable;
       this.value.outputDevices = capabilities.devices;
-      this.value.outputError = capabilities.nativeError ?? capabilities.decoderError ?? null;
+      this.value.outputError = capabilities.nativeError ?? (this.windowsOutput ? null : capabilities.decoderError) ?? null;
       this.emit();
     }
     return capabilities;
   }
 
-  async setBackend(backend: "browser" | "coreaudio", deviceId = "default"): Promise<void> {
+  async setBackend(backend: "browser" | "coreaudio", deviceId = "default", discovered?: AudioCapabilities): Promise<void> {
     if (this.disposed) return;
     const outputRequest = ++this.outputOperation;
     if (backend === "coreaudio") {
-      const capabilities = await this.refreshOutputs();
+      const capabilities = discovered ?? await this.refreshOutputs();
       if (outputRequest !== this.outputOperation || this.disposed) return;
       if (!capabilities.nativeAvailable) throw new Error(capabilities.nativeError || "CoreAudio 输出不可用，请检查 FFmpeg 和 Apple Command Line Tools");
     }
@@ -236,7 +244,7 @@ export class MusicPlayer {
     this.releaseSong();
     this.value.playing = false; this.value.loading = false; this.value.error = null;
     this.transport = resume ? "loading" : current ? "paused" : "idle";
-    if (this.value.backend === "coreaudio") await this.nativeCommand({ action: "stop" });
+    if (this.value.backend === "coreaudio") await this.nativeCommand({ action: "stop" }).catch(() => {});
     if (outputRequest !== this.outputOperation || this.disposed) return;
     this.value.backend = backend;
     this.value.outputDeviceId = deviceId;
@@ -251,14 +259,15 @@ export class MusicPlayer {
         this.emit(); throw error;
       }
       if (outputRequest !== this.outputOperation || this.disposed) return;
-      this.startNativePoll();
-    } else this.stopNativePoll();
+    }
+    this.stopNativePoll();
     this.value.currentTime = position;
     this.pendingSeek = current ? position : null;
     this.emit();
     if (resume && current) {
       await this.play(current.id);
-      if (outputRequest === this.outputOperation) this.seek(position);
+      if (outputRequest === this.outputOperation && !(this.windowsOutput && this.value.backend === "coreaudio"))
+        this.seek(position);
     }
   }
 
@@ -279,7 +288,8 @@ export class MusicPlayer {
     } catch (error) {
       if (outputRequest !== this.outputOperation || this.disposed) return;
       this.value.outputError = error instanceof Error ? error.message : "输出设备不可用";
-      this.fail(this.value.outputError);
+      if (this.windowsOutput) await this.nativeFailure(this.operation, error);
+      else this.fail(this.value.outputError);
       throw error;
     }
   }
@@ -322,25 +332,45 @@ export class MusicPlayer {
 
   /** 把一首歌插到当前曲目之后，不打断正在播放的，也不改动随机顺序的其余部分。 */
   playNext(track: MusicTrack): void {
-    if (this.disposed || !track) return;
-    const queue = [...this.value.queue];
-    const existing = queue.findIndex((item) => item.id === track.id);
-    if (existing !== -1) queue.splice(existing, 1);
-    const at = Math.max(0, this.value.currentIndex + 1);
-    queue.splice(at, 0, track);
-    // 关随机时恢复的是 preShuffleQueue，插队曲目也要同步进去
-    if (this.preShuffleQueue) {
-      const restored = this.preShuffleQueue.filter((item) => item.id !== track.id);
-      const currentId = this.value.currentTrack?.id;
-      const where = currentId ? restored.findIndex((item) => item.id === currentId) : -1;
-      restored.splice(where === -1 ? restored.length : where + 1, 0, track);
-      this.preShuffleQueue = restored;
-    }
-    this.setQueue(queue);
-    this.emit();
+    if (this.disposed || !track || track.id === this.value.currentTrack?.id) return;
+    const insert = (items: readonly MusicTrack[]) => {
+      const queue = items.filter(item => item.id !== track.id);
+      const at = queue.findIndex(item => item.id === this.value.currentTrack?.id);
+      queue.splice(at + 1, 0, track);
+      return queue;
+    };
+    if (this.preShuffleQueue) this.preShuffleQueue = insert(this.preShuffleQueue);
+    this.setQueue(insert(this.repeatOneBackup?.queue ?? this.value.queue), { keepOrder: true });
   }
 
-  async play(id: string, tracks?: readonly MusicTrack[]): Promise<void> {
+  appendTrack(track: MusicTrack): boolean {
+    const queue = this.repeatOneBackup?.queue ?? this.value.queue;
+    if (this.disposed || queue.some(item => item.id === track.id)) return false;
+    if (this.preShuffleQueue) this.preShuffleQueue.push(track);
+    this.setQueue([...queue, track], { keepOrder: true });
+    return true;
+  }
+
+  private warmKey = "";
+  private warmUntil = 0;
+  private warmController?: AbortController;
+
+  private warmOnline(track: MusicTrack): void {
+    const url = track.audioUrl;
+    if (!/^\/api\/online\/(qq|netease)\/stream\?/.test(url)) return;
+    if (this.warmKey === url && performance.now() < this.warmUntil) return;
+    this.warmController?.abort();
+    const controller = this.warmController = new AbortController();
+    this.warmKey = url;
+    this.warmUntil = performance.now() + 12000;
+    void fetch(url.replace("/stream?", "/url?") + "&warm=1", {
+      cache: "no-store", signal: controller.signal,
+    }).then(response => response.body?.cancel()).catch(() => {
+      if (controller === this.warmController) this.warmKey = "";
+    });
+  }
+
+  async play(id: string, tracks?: readonly MusicTrack[], automatic = false): Promise<void> {
     if (this.disposed) return;
     // 单曲循环时换歌：用新队列替换，并按新歌重建「单曲」队列
     if (this.value.repeatMode === "one" && tracks) {
@@ -378,7 +408,9 @@ export class MusicPlayer {
       this.value.queue = queue;
       this.value.currentIndex = 0;
     }
-    if (this.value.backend === "coreaudio") return this.playNative(track, queue, index);
+    const manual = !automatic && !!this.value.currentTrack && this.value.currentTrack.id !== track.id;
+    if (manual) this.warmOnline(track);
+    if (this.value.backend === "coreaudio") return this.playNative(track, queue, index, manual);
     if (this.value.songTransitionMode === "gapless" && !this.gaplessFallback)
       return this.playGapless(track, queue, index);
     this.gapless?.stop();
@@ -400,7 +432,7 @@ export class MusicPlayer {
     this.value.playing = !!resume && !resume.paused;
     this.value.currentTime = resume
       ? this.pendingSeek ?? seconds(resume.currentTime)
-      : 0;
+      : retainedSeek ?? 0;
     this.value.duration =
       (resume ? seconds(resume.duration) : 0) || seconds(track.duration);
     if (!resume) this.pendingSeek = retainedSeek;
@@ -412,6 +444,10 @@ export class MusicPlayer {
     this.emit();
     if (request !== this.operation || this.disposed) return;
 
+    // Count the outgoing envelope toward the gain lookup budget.
+    const gainReady = this.normalization.settings.mode !== "off" && !resume
+      ? this.normalization.beforeStart(track, () => request === this.operation && !this.disposed)
+      : undefined;
     if (!resume) {
       const outgoing = this.song;
       if (
@@ -420,7 +456,7 @@ export class MusicPlayer {
         !outgoing.ended &&
         this.value.songTransitionMode !== "gapless"
       ) {
-        await this.fadeSong(outgoing, 0);
+        await this.fadeSong(outgoing, 0, manual ? MANUAL_FADE_MS : SONG_FADE_MS);
         if (request !== this.operation || this.disposed) return;
       }
       // Release the outgoing source before the next one can start: songs never overlap.
@@ -451,6 +487,10 @@ export class MusicPlayer {
       } finally { if (this.preparation === controller) this.preparation = undefined; }
       if (request !== this.operation || this.disposed) return;
     }
+    if (gainReady) {
+      await gainReady;
+      if (request !== this.operation || this.disposed) return;
+    }
     const audio = this.song ?? this.createSong(track, audioUrl);
 
     // A shared transition promise keeps rapid BGM toggles from bypassing this silence gate.
@@ -458,6 +498,7 @@ export class MusicPlayer {
     if (request !== this.operation || this.disposed || this.song !== audio)
       return;
     try {
+      if (this.songNode && this.gainContext?.state === "suspended") void this.gainContext.resume().catch(() => {});
       await audio.play();
       if (request !== this.operation || this.disposed || this.song !== audio) {
         if (this.song !== audio || !this.expectsSong()) audio.pause();
@@ -470,7 +511,7 @@ export class MusicPlayer {
         this.emit();
         if (request !== this.operation || this.disposed || this.song !== audio)
           return;
-        if (this.value.songTransitionMode === "fade-in-out") await this.fadeSong(audio, 1);
+        if (this.value.songTransitionMode === "fade-in-out") await this.fadeSong(audio, 1, manual ? MANUAL_FADE_MS : SONG_FADE_MS);
         else this.setSongGain(1);
       }
     } catch (error) {
@@ -478,6 +519,27 @@ export class MusicPlayer {
         return;
       this.fail(this.playbackError(track, error));
     }
+  }
+
+  async reloadOnlineTrack(id: string): Promise<void> {
+    const track = this.value.currentTrack;
+    if (this.disposed || track?.id !== id || !track.audioUrl.startsWith("/api/online/")) return;
+    if (this.normalization.settings.mode !== "off") this.observeNormalization();
+    if (this.windowsOutput && this.value.backend === "coreaudio") {
+      this.pendingSeek = this.value.currentTime;
+      if (this.expectsSong()) await this.play(id);
+      return;
+    }
+    const position = this.pendingSeek ?? (this.gapless?.trackId === id ? this.gapless.position :
+      this.songTrackId === id && this.song ? seconds(this.song.currentTime) : this.value.currentTime);
+    const resume = this.expectsSong();
+    ++this.operation;
+    this.preparation?.abort();
+    this.gapless?.stop();
+    this.releaseSong();
+    this.pendingSeek = position;
+    if (resume) await this.play(id);
+    else if (this.transport === "paused") this.createSong(track);
   }
 
   async toggle(): Promise<void> {
@@ -520,7 +582,7 @@ export class MusicPlayer {
 
   async next(): Promise<void> {
     if (this.disposed) return;
-    if (this.value.backend === "coreaudio") {
+    if (this.value.backend === "coreaudio" && !(this.windowsOutput && this.transport === "loading")) {
       const operation = this.operation; await this.cancelNativeNext();
       if (operation !== this.operation || this.disposed) return;
     }
@@ -535,7 +597,7 @@ export class MusicPlayer {
 
   async previous(): Promise<void> {
     if (this.disposed) return;
-    if (this.value.backend === "coreaudio") {
+    if (this.value.backend === "coreaudio" && !(this.windowsOutput && this.transport === "loading")) {
       const operation = this.operation; await this.cancelNativeNext();
       if (operation !== this.operation || this.disposed) return;
     }
@@ -620,6 +682,11 @@ export class MusicPlayer {
     return keepFirst ? [keepFirst, ...rest] : rest;
   }
 
+  upcomingTrack(): MusicTrack | undefined {
+    const index = this.stepIndex(1, true);
+    return index === null || index === this.value.currentIndex ? undefined : this.value.queue[index];
+  }
+
   private stepIndex(step: 1 | -1, natural = false): number | null {
     const queue = this.value.queue;
     if (queue.length === 0) return null;
@@ -641,13 +708,27 @@ export class MusicPlayer {
       const target = Math.max(0, this.value.duration > 0 ? Math.min(this.value.duration, position) : position);
       this.value.currentTime = target; this.emit();
       const operation = ++this.operation;
-      const cancelled = this.cancelNativeNext();
-      void cancelled.then(() => {
+      const online = this.windowsOutput && this.value.currentTrack?.audioUrl?.startsWith("/api/online/");
+      clearTimeout(this.onlineSeekTimer);
+      this.seekingOperation = operation;
+      const commit = async () => {
         if (operation !== this.operation || this.disposed) return;
-        return this.nativeCommand({ action: "seek", position: target });
-      }).then(state => {
-        if (state && operation === this.operation) { this.adoptNativePosition(state); this.emit(); this.prepareSuccessor(); }
-      }).catch((error) => { if (operation === this.operation && !this.disposed) this.fail(error.message); });
+        try {
+          await this.cancelNativeNext();
+          if (operation !== this.operation || this.disposed) return;
+          const state = await this.nativeCommand({ action: "seek", position: target });
+          if (operation === this.operation && !this.disposed) {
+            this.adoptNativePosition(state); this.emit(); this.prepareSuccessor();
+          }
+        } catch (error) {
+          if (operation === this.operation && !this.disposed) this.fail((error as Error).message);
+        } finally {
+          if (this.seekingOperation === operation) this.seekingOperation = undefined;
+        }
+      };
+      // Repeated key events or mini-player scrubs should open only the final range.
+      if (online) this.onlineSeekTimer = setTimeout(() => void commit(), 48);
+      else void commit();
       return;
     }
     if (this.gapless?.trackId) {
@@ -672,7 +753,7 @@ export class MusicPlayer {
     this.emit();
   }
 
-  stop(): void {
+  stop({ clearCurrent = false } = {}): void {
     if (this.disposed) return;
     ++this.operation;
     this.preparation?.abort();
@@ -685,8 +766,71 @@ export class MusicPlayer {
     this.value.loading = false;
     this.value.currentTime = 0;
     this.value.error = null;
+    if (clearCurrent) {
+      this.pendingSeek = null;
+      this.value.currentTrack = null;
+      this.value.currentIndex = -1;
+      this.value.duration = 0;
+    }
     this.emit();
     void this.reconcileBgm();
+  }
+
+  private readonly normalization = new ReplayGain(track => this.applyNormalization(track));
+  private gainContext?: AudioContext;
+  private songNode?: GainNode;
+  private songSource?: MediaElementAudioSourceNode;
+  private observedQueue?: readonly MusicTrack[];
+  private observedKey = "";
+
+  setReplayGain(settings: GainSettings): void {
+    this.observedKey = "";
+    this.normalization.settings = { ...settings };
+    this.observeNormalization();
+    const current = this.value.currentTrack;
+    if (current) this.applyNormalization(current);
+    const next = this.value.queue[this.stepIndex(1, true) ?? -1];
+    if (next && next !== current) this.applyNormalization(next);
+  }
+
+  private gainLookahead(): MusicTrack[] {
+    const { queue, currentIndex, repeatMode } = this.value;
+    if (currentIndex < 0 || repeatMode === "one") return [];
+    const upcoming: MusicTrack[] = [];
+    // Shuffle is already reflected in queue order. Do not walk past the end
+    // unless list repeat is enabled, or request a duplicate of this song.
+    for (let step = 1; step <= 2 && step < queue.length; step++) {
+      const position = currentIndex + step;
+      if (position >= queue.length && repeatMode !== "all") break;
+      upcoming.push(queue[position % queue.length]);
+    }
+    return upcoming;
+  }
+
+  private observeNormalization(): void {
+    this.normalization.observe(this.value.currentTrack, ...this.gainLookahead());
+  }
+
+  private applyNormalization(track: MusicTrack): void {
+    const factor = this.normalization.factor(track);
+    if (this.song && this.songTrackId === track.id) {
+      if (!this.songNode && this.normalization.settings.mode !== "off" && typeof AudioContext !== "undefined") {
+        try {
+          const context = this.gainContext ??= new AudioContext();
+          if (context.state === "suspended") void context.resume().catch(() => {});
+          const node = context.createGain();
+          node.connect(context.destination);
+          this.songSource = context.createMediaElementSource(this.song);
+          this.songSource.connect(node);
+          this.songNode = node;
+        } catch { /* Native element volume remains available. */ }
+      }
+      if (this.songNode) this.songNode.gain.setTargetAtTime(factor, this.songNode.context.currentTime, .055);
+      this.setSongGain(this.songGain);
+    }
+    this.gapless?.refreshGain();
+    if (this.windowsOutput && this.value.backend === "coreaudio")
+      void this.nativeCommand({ action: "replayGain", trackId: track.id, replayGain: factor }).catch(() => {});
   }
 
   setVolume(volume: number): void {
@@ -765,11 +909,15 @@ export class MusicPlayer {
 
   dispose(): void {
     if (this.disposed) return;
+    clearTimeout(this.onlineSeekTimer);
     // pagehide may unload this document before a normal fetch reaches the local
     // service. This tiny request must survive unload; hidden tabs still keep
     // playing because visibilitychange never calls dispose().
     if (this.value.backend === "coreaudio") void this.nativeCommand({ action: "stop" }, true).catch(() => {});
     this.preparation?.abort();
+    this.warmController?.abort();
+    this.normalization.clear();
+    void this.gainContext?.close().catch(() => {});
     this.gapless?.dispose(); this.gapless = undefined;
     ++this.nativePrepareGeneration;
     this.stopNativePoll();
@@ -797,6 +945,13 @@ export class MusicPlayer {
     this.songTrackId = track.id;
     this.songGain = this.value.songTransitionMode === "fade-in-out" ? 0 : 1;
     audio.preload = "metadata";
+    if (this.normalization.settings.mode !== "off") {
+      this.applyNormalization(track);
+      if (this.songNode) {
+        this.songNode.gain.cancelScheduledValues(0);
+        this.songNode.gain.value = this.normalization.factor(track);
+      }
+    }
     this.setSongGain(this.songGain);
     const active = () =>
       !this.disposed &&
@@ -869,7 +1024,7 @@ export class MusicPlayer {
       const next = index === null ? undefined : this.value.queue[index];
       if (next) {
         // No idle intermediate state, so BGM never appears between songs.
-        void this.play(next.id);
+        void this.play(next.id, undefined, true);
       } else {
         ++this.operation;
         this.transport = "idle";
@@ -904,6 +1059,8 @@ export class MusicPlayer {
 
   private releaseSong(): void {
     this.cancelSongFade();
+    this.songSource?.disconnect(); this.songSource = undefined;
+    this.songNode?.disconnect(); this.songNode = undefined;
     const old = this.song;
     this.song = undefined;
     this.songTrackId = undefined;
@@ -917,10 +1074,11 @@ export class MusicPlayer {
 
   private setSongGain(gain: number): void {
     this.songGain = unit(gain);
-    if (this.song) this.song.volume = unit(this.value.volume * this.songGain);
+    if (this.song) this.song.volume = unit(this.value.volume * this.songGain *
+      (this.songNode || this.songTrackId !== this.value.currentTrack?.id ? 1 : this.normalization.factor(this.value.currentTrack)));
   }
 
-  private fadeSong(audio: HTMLAudioElement, target: number): Promise<void> {
+  private fadeSong(audio: HTMLAudioElement, target: number, duration: number): Promise<void> {
     this.cancelSongFade();
     if (this.song !== audio) return Promise.resolve();
     const start = this.songGain;
@@ -936,7 +1094,7 @@ export class MusicPlayer {
       };
       const step = () => {
         if (this.songFade !== fade) return;
-        const progress = Math.min(1, (performance.now() - startedAt) / SONG_FADE_MS);
+        const progress = Math.min(1, (performance.now() - startedAt) / duration);
         this.setSongGain(start + (target - start) * progress);
         if (progress < 1) fade.timer = setTimeout(step, 16);
         else {
@@ -1048,7 +1206,7 @@ export class MusicPlayer {
           // 用循环模式决定后继：单曲循环回到本曲，列表循环绕回队首
           const successor = this.stepIndex(1, true);
           const next = successor === null ? undefined : this.value.queue[successor];
-          if (next) { this.gaplessWarning(); void this.play(next.id); }
+          if (next) { this.gaplessWarning(); void this.play(next.id, undefined, true); }
           else {
             this.transport = "idle"; this.value.playing = false;
             this.value.currentTime = this.value.duration; this.emit(); void this.reconcileBgm();
@@ -1061,11 +1219,17 @@ export class MusicPlayer {
           this.transport = "paused"; this.emit();
         },
       });
+      this.gapless.trackGain = track => this.normalization.factor(track);
       this.gapless.volume(this.value.volume);
       // resume() is invoked in this synchronous gesture turn, before any await.
       const unlocked = this.gapless.unlock();
       await Promise.all([unlocked, this.reconcileBgm()]);
       if (request !== this.operation || this.disposed) return;
+      if (this.normalization.settings.mode !== "off") {
+        if (!same) this.gapless.stop();
+        await this.normalization.beforeStart(track, () => request === this.operation && !this.disposed);
+        if (request !== this.operation || this.disposed) return;
+      }
       await this.gapless.play(track, position, controller.signal);
       if (request !== this.operation || this.disposed) return;
       if (this.pendingSeek !== null) { this.gapless.seek(this.pendingSeek); this.pendingSeek = null; }
@@ -1116,13 +1280,13 @@ export class MusicPlayer {
     }
   }
 
-  private cancelNativeNext(adopt = true): Promise<void> {
+  private cancelNativeNext(adopt = true, supersede = false): Promise<void> {
     const expected = this.nativePreparedId ?? this.nativeHandoffId;
     this.nativeHandoffId = adopt ? expected : undefined;
     const operation = this.operation;
     ++this.nativePrepareGeneration; this.nativePreparedId = undefined;
     if (!this.disposed && this.value.backend === "coreaudio")
-      return this.nativeCommand({ action: "cancelNext" }).then(state => {
+      return this.nativeCommand({ action: "cancelNext", supersede }).then(state => {
         if (adopt && !this.disposed && operation === this.operation && this.value.backend === "coreaudio") {
           this.adoptNativePosition(state, expected); this.nativeHandoffId = undefined;
         }
@@ -1145,15 +1309,29 @@ export class MusicPlayer {
   }
 
   private async nativeCommand(command: Record<string, unknown>, keepalive = false): Promise<NativeState> {
+    if (this.windowsOutput && typeof command.trackId === "string" && command.action !== "replayGain") {
+      const track = this.value.queue.find(t => t.id === command.trackId);
+      if (command.action === "play" || command.action === "prepareNext")
+        command = { ...command, replayGain: this.normalization.factor(track) };
+      const url = track?.audioUrl;
+      if (url?.startsWith("/api/online/")) command = { ...command, quality: new URLSearchParams(url.split("?")[1]).get("quality") };
+    }
     const response = await fetch("/api/output/command", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command), keepalive });
     const result = await response.json() as NativeState & { error?: string };
-    if (!response.ok) throw new Error(result.error || "CoreAudio 输出失败");
+    if (!response.ok) throw new Error(result.error || "原生音频输出失败");
+    // A scan can finish during a native fade or decoder startup, before the
+    // clip exists. Reconcile its gain after the host acknowledges the load.
+    if (this.windowsOutput && !this.disposed && this.value.backend === "coreaudio" &&
+        (command.action === "play" || command.action === "prepareNext")) {
+      const track = this.value.queue.find(t => t.id === command.trackId);
+      if (track && this.normalization.factor(track) !== command.replayGain) this.applyNormalization(track);
+    }
     return result;
   }
 
-  private async playNative(track: MusicTrack, queue: readonly MusicTrack[], index: number): Promise<void> {
+  private async playNative(track: MusicTrack, queue: readonly MusicTrack[], index: number, manual: boolean): Promise<void> {
     const request = ++this.operation;
-    const cancelled = this.cancelNativeNext(false);
+    const cancelled = this.cancelNativeNext(false, this.windowsOutput && this.transport === "loading");
     const same = this.value.currentTrack?.id === track.id;
     if (!same) this.pendingSeek = null;
     this.value.queue = [...queue]; this.value.currentTrack = track; this.value.currentIndex = index;
@@ -1163,16 +1341,61 @@ export class MusicPlayer {
     await Promise.all([cancelled, this.reconcileBgm()]);
     if (request !== this.operation || this.disposed) return;
     try {
-      const state = await this.nativeCommand({ action: "play", trackId: track.id, deviceId: this.value.outputDeviceId, volume: this.value.volume, transitionMode: this.value.songTransitionMode });
+      if (this.windowsOutput && this.normalization.settings.mode !== "off") {
+        const active = () => request === this.operation && !this.disposed;
+        const outgoing = manual
+          ? this.nativeCommand({ action: "stop", manual: true, transitionMode: this.value.songTransitionMode })
+          : undefined;
+        await Promise.all([outgoing, this.normalization.beforeStart(track, active)]);
+        if (!active()) return;
+      }
+      const initialPosition = this.windowsOutput ? this.pendingSeek ?? undefined : undefined;
+      const state = await this.nativeCommand({ action: "play", manual, trackId: track.id, position: initialPosition, deviceId: this.value.outputDeviceId, volume: this.value.volume, transitionMode: this.value.songTransitionMode });
       if (request !== this.operation || this.disposed) return;
+      // Windows already primed at the requested position. Only re-seek if
+      // the listener moved the slider while the new clip was opening.
+      if (this.pendingSeek === initialPosition) this.pendingSeek = null;
       this.nativeEndedSerial = state.endedSerial;
+      this.checkNativeTiming(state, true);
       this.value.duration = state.duration; this.value.currentTime = state.currentTime;
       this.value.playing = state.playing; this.value.loading = false;
       this.transport = state.playing ? "playing" : "paused";
-      this.emit(); this.startNativePoll();
+      this.emit(); if (this.transport === "playing") this.startNativePoll();
       if (this.pendingSeek !== null) { const position = this.pendingSeek; this.pendingSeek = null; this.seek(position); }
       else this.prepareSuccessor();
-    } catch (error) { if (request === this.operation && !this.disposed) this.fail(error instanceof Error ? error.message : "CoreAudio 播放失败"); }
+    } catch (error) { await this.nativeFailure(request, error); }
+  }
+
+  private async nativeFailure(request: number, error: unknown): Promise<void> {
+    if (request !== this.operation || this.disposed || this.value.backend !== "coreaudio") return;
+    const message = error instanceof Error ? error.message : "原生音频播放失败";
+    if (!this.windowsOutput) return this.fail(message);
+    this.stopNativePoll();
+    await this.nativeCommand({ action: "stop" }).catch(() => {});
+    if (request !== this.operation || this.disposed) return;
+    this.value.backend = "browser";
+    this.value.outputError = message + "，已切回浏览器输出。";
+    this.pendingSeek = this.value.currentTime;
+    const track = this.value.currentTrack;
+    if (track && this.expectsSong()) await this.play(track.id);
+    else this.emit();
+  }
+
+  private audioCounters = { underruns: 0, lateCallbacks: 0, switches: 0 };
+  private audioReportAfter = 0;
+  private checkNativeTiming(state: NativeState, reset = false): void {
+    if (!this.windowsOutput) return;
+    const counters = this.audioCounters;
+    const { underruns = 0, lateCallbacks = 0, switches = 0 } = state;
+    const fault = underruns > counters.underruns ? "starved"
+      : lateCallbacks > counters.lateCallbacks ? "late" : switches > counters.switches ? "rerouted" : "";
+    counters.underruns = underruns;
+    counters.lateCallbacks = lateCallbacks;
+    counters.switches = switches;
+    if (reset || !fault || performance.now() < this.audioReportAfter) return;
+    this.audioReportAfter = performance.now() + 15000;
+    const bridge = (globalThis as unknown as { chrome?: { webview?: { postMessage(message: string): void } } }).chrome?.webview;
+    try { bridge?.postMessage("audio:" + fault); } catch { /* The host can be closing */ }
   }
 
   private startNativePoll(): void {
@@ -1181,35 +1404,41 @@ export class MusicPlayer {
     const poll = async () => {
       if (this.disposed || this.value.backend !== "coreaudio" || epoch !== this.nativePollEpoch) return;
       const request = this.operation;
+      if (this.seekingOperation === request) {
+        this.nativePoll = setTimeout(poll, 200);
+        return;
+      }
       try {
         const response = await fetch("/api/output/state");
         const state = await response.json() as NativeState & { error?: string };
-        if (!response.ok) throw new Error(state.error || "无法读取 CoreAudio 状态");
+        if (!response.ok) throw new Error(state.error || "无法读取 原生音频状态");
         if (this.disposed || this.value.backend !== "coreaudio" || epoch !== this.nativePollEpoch) return;
         if (request === this.operation && this.transport === "playing" && state.trackId !== this.value.currentTrack?.id) {
           const index = this.value.queue.findIndex(track => track.id === state.trackId);
           if ((state.trackId === this.nativePreparedId || state.trackId === this.nativeHandoffId) && index >= 0) {
             this.value.currentTrack = this.value.queue[index]; this.value.currentIndex = index;
             if (state.playing) this.prepareSuccessor();
-          } else throw new Error("CoreAudio 播放进程已重启或状态已改变，请重新播放");
+          } else throw new Error("原生音频进程已重启或状态已改变，请重新播放");
         }
         if (request === this.operation && state.trackId === this.value.currentTrack?.id && this.transport !== "loading") {
           if (state.error) throw new Error(state.error);
+          this.checkNativeTiming(state);
           this.value.currentTime = state.currentTime; this.value.duration = state.duration;
           this.value.playing = state.playing;
           if (state.endedSerial !== this.nativeEndedSerial && this.transport === "playing") {
             this.nativeEndedSerial = state.endedSerial;
-            const next = this.value.queue[this.value.currentIndex + 1];
+            const successor = this.stepIndex(1, true);
+            const next = successor === null ? undefined : this.value.queue[successor];
             if (next) {
               if (this.value.songTransitionMode === "gapless") this.gaplessWarning();
-              void this.play(next.id);
+              void this.play(next.id, undefined, true);
             }
             else { this.transport = "idle"; this.value.playing = false; void this.reconcileBgm(); }
           }
           this.emit();
         }
       } catch (error) {
-        if (!this.disposed && request === this.operation && this.value.backend === "coreaudio" && this.expectsSong()) this.fail(error instanceof Error ? error.message : "CoreAudio 连接已断开");
+        if (!this.disposed && request === this.operation && this.value.backend === "coreaudio" && this.expectsSong()) await this.nativeFailure(request, error);
       }
       if (!this.disposed && this.value.backend === "coreaudio" && epoch === this.nativePollEpoch) this.nativePoll = setTimeout(poll, 200);
     };
@@ -1319,9 +1548,26 @@ export class MusicPlayer {
 
   private emit(): void {
     if (this.disposed) return;
+    if (this.nativePoll && this.transport !== "playing") this.stopNativePoll();
+    if (this.transport === "playing" && this.value.songTransitionMode !== "gapless" &&
+        this.value.duration > 0 && this.value.duration - this.value.currentTime <= 9) {
+      const next = this.upcomingTrack();
+      if (next) this.warmOnline(next);
+    }
+    if (this.normalization.settings.mode !== "off") {
+      const key = [this.value.currentTrack?.audioUrl, this.value.currentTrack?.id, this.value.currentIndex,
+        this.value.repeatMode, this.value.songTransitionMode].join("|");
+      if (this.observedQueue !== this.value.queue || key !== this.observedKey) {
+        this.observedQueue = this.value.queue;
+        this.observedKey = key;
+        this.observeNormalization();
+        if (this.value.playing && this.value.currentTrack) this.normalization.lock(this.value.currentTrack);
+      }
+    }
+    const snapshot = this.state;
     for (const listener of this.listeners) {
       try {
-        listener(this.state);
+        listener(snapshot);
       } catch (error) {
         console.error("MusicPlayer state listener failed", error);
       }

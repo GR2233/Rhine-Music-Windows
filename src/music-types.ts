@@ -1,5 +1,6 @@
 /** JSON contract shared by the local music service and the visual interface. */
 export interface MusicTrack {
+  onlineVolume?: { gain?: number; peak?: number };
   id: string;
   albumId: string;
   title: string;
@@ -167,6 +168,7 @@ export interface MusicLibrary {
   onlineEnabled: boolean;
   /** 扫描使用的解析线程数（1 / 2 / 4）。 */
   scanWorkers?: number;
+  watchLibrary?: boolean;
   autoScanOnStart?: boolean;
   enrich?: {
     running: boolean;

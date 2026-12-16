@@ -437,6 +437,9 @@ export class ArchiveScene {
       }
       this.appearance.register(name, mat, arrayMat);
       const inst = new THREE.InstancedMesh(geom, arrayMat, count);
+      // Every part of a shelf card uses the same transform. Share one GPU
+      // attribute across all material passes, including the printed cover.
+      if (this.instances.length) inst.instanceMatrix = this.instances[0].instanceMatrix;
       inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       inst.castShadow = name === "Optical_Diffuser";
       inst.receiveShadow = true;
@@ -445,6 +448,7 @@ export class ArchiveScene {
       this.scene.add(inst);
     }
     this.covers = new CoverAtlas(count, this.renderer.capabilities.maxTextureSize, this.renderer.capabilities.getMaxAnisotropy(), this.selectionLighting, this.renderer);
+    if (musicLibrary && this.instances.length) this.covers.array.instanceMatrix = this.instances[0].instanceMatrix;
     this.scene.add(this.covers.array);
     this.model.add(this.covers.selected);
     if (!musicLibrary) {
@@ -761,8 +765,13 @@ export class ArchiveScene {
 
   /** 最小化时把渲染目标缩到 1×1：省下几十到几百 MB 的帧缓冲/后处理缓冲。 */
   releaseRenderTargets() {
-    if (this.targetsReleased) return;
+    if (this.targetsReleased || this.disposed) return;
     this.targetsReleased = true;
+    this.covers?.park();
+    this.light.shadow.map?.dispose();
+    this.light.shadow.map = null;
+    this.light.shadow.needsUpdate = true;
+    this.renderer.renderLists.dispose();
     try {
       this.composer.setSize(1, 1);
       this.renderer.setSize(1, 1, false);
@@ -772,6 +781,7 @@ export class ArchiveScene {
   restoreRenderTargets() {
     if (!this.targetsReleased) return;
     this.targetsReleased = false;
+    this.covers?.resume();
     this.resize();
   }
 
@@ -1355,7 +1365,7 @@ export class ArchiveScene {
     this.labelTexture.needsUpdate = true;
   }
   resize() {
-    if (this.disposed) return;
+    if (this.disposed || this.targetsReleased) return;
     const w = this.container.clientWidth,
       h = this.container.clientHeight;
     const kind = this.container.closest<HTMLElement>("[data-layout]")?.dataset.layout ?? "";
@@ -1509,7 +1519,7 @@ export class ArchiveScene {
     cinematic?: { reveal: number; lift: number; zoom: number; time: number; musicIntro?: boolean },
     render = true,
   ) {
-    if (this.disposed) return;
+    if (this.disposed || this.targetsReleased) return;
     const frameStart = performance.now();
     const realDt = musicLibrary
       ? Math.max(0, Math.min(time - this.last, 0.05))
@@ -1679,7 +1689,7 @@ export class ArchiveScene {
         (this.cells[i].row + this.musicColumnRowOffset(this.cells[i].lane) - 15.5) * ROW_SPACING,
       );
     }
-    this.pulses = this.pulses.filter((p) => motionTime - p.time < 3.2);
+    if (this.pulses.length) this.pulses = this.pulses.filter((p) => motionTime - p.time < 3.2);
     const aligningCopy = this.outgoing.some((o) => o.returnY !== null);
     const idle =
       !cinematic &&
@@ -1914,14 +1924,14 @@ export class ArchiveScene {
         (!musicIntro && (cinematic || !this.looping) && i >= (musicLibrary ? 5 * this.poolRows : 160));
       this.applyMusicColumnExtent(this.dummy, hiddenCell ? 0 : cinematic ? 1 : this.musicColumnExtent(lane));
       this.dummy.updateMatrix();
-      for (const inst of this.instances) inst.setMatrixAt(i, this.dummy.matrix);
+      this.instances[0]?.setMatrixAt(i, this.dummy.matrix);
       if (musicLibrary && this.covers) {
-        this.covers.array.setMatrixAt(i, this.dummy.matrix);
+        if (!this.instances.length) this.covers.array.setMatrixAt(i, this.dummy.matrix);
         this.covers.setSlot(i, records[fileAtCell(this.cells[i])]);
       }
     }
-    for (const inst of this.instances) inst.instanceMatrix.needsUpdate = true;
-    if (musicLibrary && this.covers) this.covers.array.instanceMatrix.needsUpdate = true;
+    if (this.instances.length) this.instances[0].instanceMatrix.needsUpdate = true;
+    else if (musicLibrary && this.covers) this.covers.array.instanceMatrix.needsUpdate = true;
     this.frameStats.slots = performance.now() - slotsStart;
     const anticipation = musicLibrary && !cinematic && !this.reduced && !this.musicPresentation.placed
       ? extractionAnticipation(presentationProgress) : 0;

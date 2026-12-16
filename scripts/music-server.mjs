@@ -1,3 +1,6 @@
+import { fetchDirect, fetchMetadata } from './online-network.mjs'
+import { createReplayGain } from './replaygain.mjs'
+import { streamAudio, warmStream } from './online-stream.mjs'
 import http from 'node:http'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -92,10 +95,10 @@ async function neteaseTranslation(title, artist) {
   const query = encodeURIComponent(`${title} ${artist || ''}`.trim())
   const headers = { 'User-Agent': 'Mozilla/5.0', Referer: 'https://music.163.com/' }
   try {
-    const search = await fetch(`https://music.163.com/api/search/get?s=${query}&type=1&limit=5`, { headers, signal: AbortSignal.timeout(6000) })
+    const search = await fetchDirect(`https://music.163.com/api/search/get?s=${query}&type=1&limit=5`, { headers, signal: AbortSignal.timeout(6000) })
     const found = await search.json()
     for (const song of (found?.result?.songs ?? []).slice(0, 3)) {
-      const lyric = await fetch(`https://music.163.com/api/song/lyric?id=${song.id}&lv=-1&tv=-1`, { headers, signal: AbortSignal.timeout(6000) })
+      const lyric = await fetchDirect(`https://music.163.com/api/song/lyric?id=${song.id}&lv=-1&tv=-1`, { headers, signal: AbortSignal.timeout(6000) })
       const data = await lyric.json()
       const text = data?.tlyric?.lyric ?? ''
       if (text.trim()) return text
@@ -106,7 +109,7 @@ async function neteaseTranslation(title, artist) {
 
 /** QQ 音源代理：第一次用到时才拉起 sidecar，之后复用。 */
 function createQQProxy({ dataDir }) {
-  const state = { starting: null, port: 0, token: null, loaded: false, accounts: [], activeId: '' }
+  const state = { starting: null, port: 0, token: null, loading: null, accounts: [], activeId: '', generation: 0, restarting: null }
   const accountsFile = path.join(dataDir, 'online-qq-accounts.json')
   const legacyFile = path.join(dataDir, 'online-qq-session.json')
   const base = () => `http://127.0.0.1:${state.port}`
@@ -131,9 +134,11 @@ function createQQProxy({ dataDir }) {
     } catch { /* 存不下来也不影响本次会话 */ }
   }
 
-  async function loadToken() {
-    if (state.loaded) return
-    state.loaded = true
+  function loadToken() {
+    return state.loading ??= readAccounts()
+  }
+
+  async function readAccounts() {
     try {
       const saved = JSON.parse(await fs.readFile(accountsFile, 'utf8'))
       state.accounts = Array.isArray(saved.accounts)
@@ -159,36 +164,33 @@ function createQQProxy({ dataDir }) {
     playUrlCache.clear()
   }
 
-  async function rememberAccount(cookie) {
-    const previous = state.token
-    state.token = cookie
-    try {
-      const { json: data } = await call('/login/status')
-      const info = data?.data ?? {}
-      const profile = info.profile ?? info
-      const detail = profile?.info ?? {}
-      const uin = String(profile?.musicid ?? profile?.uin ?? info.uin ?? '')
-      if (data?.code !== 200 || !uin) throw new Error('QQ 音乐登录成功，但账号状态校验失败，请重新扫码')
-      const next = {
-        id: uin,
-        nickname: String(detail.nick ?? profile?.nick ?? ''),
-        avatar: String(detail.logo ?? ''),
-        vip: Number(profile?.identify ?? 0) > 0,
-        cookie,
-        savedAt: new Date().toISOString(),
-      }
-      state.accounts = [next, ...state.accounts.filter((account) => account.id !== uin)]
-      state.activeId = uin
-      await persistAccounts()
-      playUrlCache.clear()
-    } catch (error) {
-      state.token = previous
-      throw error
+  async function rememberAccount(cookie, response) {
+    const { json: data } = await call('/login/status', { token: cookie })
+    if (response.destroyed) throw new Error('扫码已取消')
+    const info = data?.data ?? {}
+    const profile = info.profile ?? info
+    const detail = profile?.info ?? {}
+    const uin = String(profile?.musicid ?? profile?.uin ?? info.uin ?? '')
+    if (data?.code !== 200 || !uin) throw new Error('QQ 音乐登录成功，但账号状态校验失败，请重新扫码')
+    const next = {
+      id: uin,
+      nickname: String(detail.nick ?? profile?.nick ?? ''),
+      avatar: String(detail.logo ?? ''),
+      vip: Number(profile?.identify ?? 0) > 0,
+      cookie,
+      savedAt: new Date().toISOString(),
     }
+    state.token = cookie
+    state.accounts = [next, ...state.accounts.filter((account) => account.id !== uin)]
+    state.activeId = uin
+    await persistAccounts()
+    playUrlCache.clear()
   }
 
   async function clearAccounts() {
-    try { await call('/logout') } catch { /* 后端可能已经不认了 */ }
+    try { await call('/logout', { retry: false }) } catch { /* 后端可能已经不认了 */ }
+    state.generation += 1
+    state.restarting = null
     stopQQSidecar()
     state.port = 0
     state.starting = null
@@ -204,32 +206,82 @@ function createQQProxy({ dataDir }) {
     await fs.rm(path.join(dataDir, 'qq-session-key'), { force: true })
   }
 
-  function withToken(pathname) {
-    if (!state.token) return pathname
-    return pathname + (pathname.includes('?') ? '&' : '?') + 'cookie=' + encodeURIComponent(state.token)
+  function withToken(pathname, token) {
+    if (!token) return pathname
+    return pathname + (pathname.includes('?') ? '&' : '?') + 'cookie=' + encodeURIComponent(token)
   }
 
   async function ensure() {
     if (state.port) return
     if (!state.starting) {
-      state.starting = startQQSidecar({ dataDir }).then((port) => {
-        state.port = port
+      const generation = ++state.generation
+      const starting = startQQSidecar({
+        dataDir,
+        onExit: () => {
+          if (state.generation !== generation) return
+          state.port = 0
+        },
+      }).then((port) => {
+        if (state.generation === generation) state.port = port
         return port
-      }).finally(() => { state.starting = null })
+      }).finally(() => {
+        if (state.generation === generation) state.starting = null
+      })
+      state.starting = starting
     }
     await state.starting
   }
 
-  async function call(pathname, { method = 'GET', body, anonymous = false } = {}) {
-    await ensure()
+  async function restartSidecar() {
+    if (state.restarting) return state.restarting
+    state.restarting = (async () => {
+      state.generation += 1
+      state.port = 0
+      state.starting = null
+      stopQQSidecar()
+      await ensure()
+    })().finally(() => { state.restarting = null })
+    return state.restarting
+  }
+
+  async function call(pathname, { method = 'GET', body, anonymous = false, retry = true, token } = {}) {
     await loadToken()
-    const target = anonymous ? pathname : withToken(pathname)
-    const response = await fetch(base() + target, {
+    await ensure()
+    const generation = state.generation
+    if (!state.port) throw new Error('QQ 音乐服务正在恢复，请稍后重试')
+    const target = anonymous ? pathname : withToken(pathname, token ?? state.token)
+    const requestOptions = {
       method,
       headers: body ? { 'Content-Type': 'application/json' } : undefined,
       body: body ? JSON.stringify(body) : undefined,
-    })
-    const text = await response.text()
+      signal: AbortSignal.timeout(20000),
+    }
+    let response
+    let text
+    try {
+      response = await fetchDirect(base() + target, requestOptions)
+      text = await response.text()
+    } catch (error) {
+      if (!retry) throw error
+      // A late failure from the previous child must never kill its replacement.
+      if (generation === state.generation && state.port) {
+        let alive = false
+        try {
+          const probe = await fetchDirect(base() + '/login/status', { signal: AbortSignal.timeout(2000) })
+          await probe.body?.cancel()
+          alive = true
+        } catch { /* local component stopped responding */ }
+        if (!alive && generation === state.generation && state.port) await restartSidecar()
+        if (alive && error.name === 'TimeoutError') throw error
+      }
+      return call(pathname, { method, body, anonymous, token, retry: false })
+    }
+    if (pathname === '/login/status') {
+      const data = JSON.parse(text)
+      if (!response.ok || data?.code !== 200 || !data.data || typeof data.data !== 'object')
+        throw new Error('QQ 音乐暂时无法验证登录状态，请稍后重试')
+      return { status: response.status, json: data }
+    }
     try { return { status: response.status, json: JSON.parse(text) } }
     catch { return { status: response.status, json: { code: response.status, message: text.slice(0, 200) } } }
   }
@@ -263,12 +315,21 @@ function createQQProxy({ dataDir }) {
         if (quality !== '128') return resolvePlayUrl(mid, '128')
         throw new Error('当前账号拿不到这首歌的播放地址')
       }
-      const delivered = qualityOfPlayUrl(playUrl)
-      playUrlCache.set(cacheKey, { url: playUrl, quality: delivered, expires: Date.now() + 5 * 60_000 })
-      return { url: playUrl, quality: delivered }
+      return { url: playUrl, quality: qualityOfPlayUrl(playUrl) }
     })()
     playUrlCache.set(cacheKey, { promise, expires: 0 })
-    try { return await promise } catch (error) { playUrlCache.delete(cacheKey); throw error }
+    try {
+      const result = await promise
+      // A fallback must expire too. A retired account's in-flight request
+      // must not repopulate a cleared cache.
+      if (playUrlCache.get(cacheKey)?.promise === promise) {
+        playUrlCache.set(cacheKey, { ...result, expires: Date.now() + 5 * 60_000 })
+      }
+      return result
+    } catch (error) {
+      if (playUrlCache.get(cacheKey)?.promise === promise) playUrlCache.delete(cacheKey)
+      throw error
+    }
   }
 
   return {
@@ -314,7 +375,11 @@ function createQQProxy({ dataDir }) {
     },
     async handle(request, response, route) {
       const url = new URL(request.url, 'http://127.0.0.1')
-      const send = (status, data) => json(response, status, data)
+      const send = (status, data) => {
+        if (response.destroyed || response.writableEnded) return
+        if (response.headersSent) { response.destroy(); return }
+        json(response, status, data)
+      }
       try {
         if (route === '/api/online/qq/session' && request.method === 'GET') {
           const { json: data } = await call('/login/status')
@@ -325,7 +390,7 @@ function createQQProxy({ dataDir }) {
           const loggedIn = data?.code === 200 && !!uin
           if (loggedIn && !state.accounts.length) {
             // 兼容旧版单账号会话：读到账号后迁移到账号列表。
-            try { await rememberAccount(state.token) } catch { /* 迁移失败不挡住当前登录 */ }
+            try { await rememberAccount(state.token, response) } catch { /* 迁移失败不挡住当前登录 */ }
           }
           return send(200, {
             loggedIn,
@@ -344,7 +409,8 @@ function createQQProxy({ dataDir }) {
           const unikey = key?.data?.unikey
           if (!unikey) return send(502, { error: '无法创建二维码会话' })
           const { json: created } = await call(`/login/qr/create?key=${encodeURIComponent(unikey)}`, { anonymous: true })
-          return send(200, { key: unikey, image: created?.data?.qrimg ?? '' })
+          if (!created?.data?.qrimg) return send(502, { error: '无法获取二维码，请重新扫码' })
+          return send(200, { key: unikey, image: created.data.qrimg })
         }
         if (route === '/api/online/qq/session/qr' && request.method === 'GET') {
           const key = url.searchParams.get('key') ?? ''
@@ -353,25 +419,23 @@ function createQQProxy({ dataDir }) {
             // 803 是「授权登录成功」，返回的 cookie 里带着 qqmusic_session。
             const cookie = typeof data.cookie === 'string' ? data.cookie : ''
             if (!cookie) return send(200, { code: 500, message: '登录成功但没有拿到 QQ 音乐会话' })
-            await rememberAccount(cookie)
-            return send(200, { code: 200, raw: data, accounts: publicAccounts(), activeId: state.activeId })
+            await rememberAccount(cookie, response)
+            return send(200, { code: 200, accounts: publicAccounts(), activeId: state.activeId })
           }
-          return send(200, data)
+          if (![800, 801, 802].includes(data?.code)) return send(502, { error: '扫码状态暂时不可用' })
+          return send(200, { code: data.code })
         }
         if (route === '/api/online/qq/account/switch' && request.method === 'POST') {
           const body = await bodyJson(request)
-          const previousId = state.activeId
-          const previousToken = state.token
-          await useAccount(String(body.id ?? ''))
-          const { json: data } = await call('/login/status')
+          await loadToken()
+          const account = state.accounts.find(item => item.id === String(body.id ?? ''))
+          if (!account) throw new Error('找不到这个 QQ 音乐账号')
+          const { json: data } = await call('/login/status', { token: account.cookie })
           const info = data?.data ?? {}
           const profile = info.profile ?? info
           const detail = profile?.info ?? {}
           const uin = String(profile?.musicid ?? profile?.uin ?? info.uin ?? '')
-          if (data?.code !== 200 || !uin) {
-            state.activeId = previousId
-            state.token = previousToken
-            await persistAccounts()
+          if (uin !== account.id) {
             return send(200, {
               loggedIn: false,
               message: '这个 QQ 音乐账号的登录状态已失效，请重新扫码',
@@ -379,6 +443,7 @@ function createQQProxy({ dataDir }) {
               activeId: state.activeId,
             })
           }
+          await useAccount(account.id)
           return send(200, {
             loggedIn: true,
             profile: data?.code === 200 && uin ? {
@@ -396,9 +461,33 @@ function createQQProxy({ dataDir }) {
           return send(200, { loggedIn: false, accounts: [], activeId: '' })
         }
         if (route === '/api/online/qq/search' && request.method === 'GET') {
-          const keywords = url.searchParams.get('q') ?? ''
-          const { json: data } = await call(`/search?keywords=${encodeURIComponent(keywords)}&limit=${url.searchParams.get('limit') ?? 30}`)
-          return send(200, data)
+          const keyword = (url.searchParams.get('q') ?? '').trim()
+          if (!keyword) return send(200, [])
+          const limit = Math.min(20, Math.max(1, Number.parseInt(url.searchParams.get('limit'), 10) || 20))
+          const { json: data } = await call(`/search?keyword=${encodeURIComponent(keyword)}&limit=${limit}`)
+          if (data?.code !== 200 || !Array.isArray(data.items)) throw new Error('QQ 音乐搜索暂不可用')
+          return send(200, data.items)
+        }
+        if (route === '/api/online/qq/playlist/add' && request.method === 'POST') {
+          const { owner, playlistId, songId, mid } = await bodyJson(request)
+          await loadToken()
+          const token = state.token
+          if (!token || !owner || owner !== state.activeId) return send(409, { error: '账号已变更，请重新加载音源' })
+          const id = Number(songId)
+          if (!Number.isSafeInteger(id) || id <= 0 || typeof mid !== 'string' || !/^[a-zA-Z0-9]{1,64}$/.test(mid) || !/^[1-9]\d*$/.test(playlistId))
+            return send(400, { error: '歌曲或歌单编号无效' })
+          const { json: lists } = await call('/user/playlist', { token })
+          const list = (lists?.data?.playlist ?? lists?.playlist ?? []).find(item =>
+            String(item.uin) === owner && String(item.tid) === playlistId)
+          if (!list || state.token !== token) return send(409, { error: '当前账号无法修改此歌单' })
+          const favorite = Number(list.dirId) === 201
+          const body = favorite ? { liked: true, song: { id, mid, type: 0 } }
+            : { tid: playlistId, op: 'add', songs: [{ id, type: 0 }] }
+          const { json: result } = await call(favorite ? '/user/song/like' : '/user/playlist/tracks',
+            { method: 'POST', body, token, retry: false })
+          if (result?.code !== 200 || !(favorite ? result.liked === true : result.changed === true || result.verification?.status === 'present'))
+            return send(502, { error: '暂未确认添加成功，请检查 QQ 音乐歌单' })
+          return send(200, { saved: true })
         }
         if (route === '/api/online/qq/playlists' && request.method === 'GET') {
           const { json: data } = await call('/user/playlist')
@@ -412,6 +501,7 @@ function createQQProxy({ dataDir }) {
         if (route === '/api/online/qq/url' && request.method === 'GET') {
           const mid = url.searchParams.get('mid') ?? ''
           const resolved = await resolvePlayUrl(mid, url.searchParams.get('quality') ?? 'best')
+          if (!response.destroyed && url.searchParams.get('warm') === '1') warmStream(resolved.url, { 'User-Agent':'Mozilla/5.0', Referer:'https://y.qq.com/' })
           return send(200, { mid, playUrl: resolved.url, quality: resolved.quality })
         }
         if (route === '/api/online/qq/cover' && request.method === 'GET') {
@@ -422,39 +512,34 @@ function createQQProxy({ dataDir }) {
         if (albumMid && /^[0-9A-Za-z]+$/.test(albumMid)) target = `https://y.gtimg.cn/music/photo_new/T002R500x500M000${albumMid}.jpg`
         else if (/^https?:\/\/[^/]*\.(qq\.com|gtimg\.cn)\//.test(src)) target = src.replace(/^http:/, 'https:')
         if (!target) return send(400, { error: '封面参数不合法' })
-        const image = await fetch(target, { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://y.qq.com/' } })
+        const image = await fetchDirect(target, { signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://y.qq.com/' } })
         if (!image.ok) return send(404, { error: '没有封面' })
         response.writeHead(200, { 'Content-Type': image.headers.get('content-type') ?? 'image/jpeg', 'Cache-Control': 'public, max-age=86400' })
         return response.end(Buffer.from(await image.arrayBuffer()))
       }
       if (route === '/api/online/qq/stream' && request.method === 'GET') {
           const mid = url.searchParams.get('mid') ?? ''
-          const resolved = await resolvePlayUrl(mid, url.searchParams.get('quality') ?? 'best').catch((error) => { send(502, { error: error.message }); return null })
-          if (!resolved) return
-          const playUrl = resolved.url
-          const audio = await fetch(playUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://y.qq.com/', ...(request.headers.range ? { Range: request.headers.range } : {}) },
+          const quality = url.searchParams.get('quality') ?? 'best'
+          const resolved = await resolvePlayUrl(mid, quality)
+          const serve = source => streamAudio(request, response, source.url, {
+            'User-Agent': 'Mozilla/5.0', Referer: 'https://y.qq.com/',
           })
-          if (!audio.ok) return send(502, { error: `音频服务返回 ${audio.status}` })
-          const headers = { 'Content-Type': audio.headers.get('content-type') ?? 'audio/mpeg' }
-          for (const name of ['content-length', 'content-range', 'accept-ranges']) {
-            const value = audio.headers.get(name)
-            if (value) headers[name] = value
+          try { return await serve(resolved) }
+          catch (error) {
+            // Signed URLs can expire earlier than the cache. Refresh once at
+            // the beginning only, never splice a different encode into a seek.
+            if (![401, 403, 404, 410].includes(error.upstreamStatus) || response.headersSent ||
+                response.destroyed || (request.headers.range && request.headers.range !== 'bytes=0-')) throw error
+            for (const [key, entry] of playUrlCache) {
+              if (key.startsWith(mid + ':') && entry.url === resolved.url) playUrlCache.delete(key)
+            }
+            return await serve(await resolvePlayUrl(mid, quality))
           }
-          response.writeHead(audio.status === 206 ? 206 : 200, headers)
-          if (!audio.body) return response.end()
-          const reader = audio.body.getReader()
-          request.on('close', () => { void reader.cancel().catch(() => {}) })
-          for (;;) {
-            const { done, value } = await reader.read()
-            if (done) break
-            if (!response.write(Buffer.from(value))) await new Promise((resolve) => response.once('drain', resolve))
-          }
-          return response.end()
         }
         return send(404, { error: '未知的在线接口' })
       } catch (error) {
-        return send(502, { error: error.message })
+        if (!response.headersSent) return send(502, { error: error.message })
+        response.destroy()
       }
     },
   }
@@ -467,12 +552,23 @@ export async function createMusicServer({
   store: providedStore,
   autoScan = true,
 } = {}) {
-  const store = providedStore ?? await new MusicLibraryStore({ dataDir, defaultRoots }).init()
+  const store = providedStore ?? await new MusicLibraryStore({ dataDir, defaultRoots, sqlite: true, fetcher: fetchMetadata }).init()
   const qq = createQQProxy({ dataDir })
   const netease = createNeteaseProxy({ dataDir })
   const playlists = await new PlaylistStore(store.dataDir).init()
   const decoder = new AudioDecoder({ dataDir: store.dataDir ?? dataDir })
-  const output = new NativeAudioOutput({ dataDir: store.dataDir ?? dataDir, decoder, trackFile: (id) => store.trackFile(id) })
+  const windowsBinary = process.platform === 'win32' ? path.join(PROJECT_DIR, 'native/windows/bin/RhineWasapi.exe') : undefined
+  // Accept indexed IDs only. Never forward a client-provided path or URL to Media Foundation.
+  function onlineSource(id, quality) {
+    const route = id.startsWith('qq-') ? 'qq/stream?mid=' : 'netease/stream?id='
+    const level = typeof quality === 'string' && /^[a-zA-Z0-9_-]{1,32}$/.test(quality) ? quality : 'best'
+    return 'http://127.0.0.1:' + server.address().port + '/api/online/' + route + id.slice(3) + '&quality=' + level
+  }
+  const replayGain = createReplayGain({
+    store, dataDir: store.dataDir ?? dataDir, windowsBinary, onlineSource: (id, quality) => onlineSource(id, quality) + '&analysis=1', decoder,
+    neteaseVolume: async (id, quality) => (await netease.resolvePlayUrl(id, quality)).volume,
+  })
+  const output = new NativeAudioOutput({ windowsBinary, onlineSource, dataDir: store.dataDir ?? dataDir, decoder, trackFile: (id) => store.trackFile(id) })
   // Tray / mini player bridge: the page is the only owner of playback, so it
   // publishes its state here and picks commands up from a Server-Sent Events
   // stream. Everything stays on loopback.
@@ -503,7 +599,7 @@ export async function createMusicServer({
       })
     },
   }
-  const lyrics = new MusicLyricsService()
+  const lyrics = new MusicLyricsService({ fetcher: fetchMetadata })
   const server = http.createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff')
     response.setHeader('Referrer-Policy', 'same-origin')
@@ -516,13 +612,22 @@ export async function createMusicServer({
       if (route.includes('\0') || route.includes('\\')) return json(response, 400, { error: '无效路径' })
       const get = request.method === 'GET' || request.method === 'HEAD'
       if (route === '/api/health' && get) return json(response, 200, { service: 'rhine-local-music', projectDir: PROJECT_DIR, pid: process.pid })
+      if (route === '/api/audio/replaygain' && request.method === 'POST') {
+        const control = new AbortController()
+        response.once('close', () => { if (!response.writableFinished) control.abort() })
+        const { trackId, quality, mode, volume, preview } = await bodyJson(request)
+        const result = typeof trackId === 'string' && (quality == null || typeof quality === 'string' && /^[a-z0-9_-]{1,32}$/i.test(quality))
+          ? await replayGain(trackId, quality ?? 'best', mode, () => response.destroyed, volume, preview === true, control.signal).catch(() => null) : null
+        return json(response, 200, result ?? {})
+      }
       if (route === '/api/audio/capabilities' && get) {
         await decoder.init()
         let devices = [], nativeError = null
-        if (decoder.ffmpeg && process.platform === 'darwin') {
-          try { devices = await output.devices() } catch (error) { nativeError = error.message }
+        const supported = !!windowsBinary || (!!decoder.ffmpeg && process.platform === 'darwin')
+        if (supported) {
+          try { devices = await output.devices(); if (windowsBinary && !devices.length) nativeError = "未找到可用的音频输出设备" } catch (error) { nativeError = error.message }
         }
-        return json(response, 200, { decoderAvailable: !!decoder.ffmpeg, decoder: decoder.version ?? null, decoderError: decoder.error ?? null, nativeAvailable: !!decoder.ffmpeg && process.platform === 'darwin' && !nativeError, nativeError, devices: [{ id: 'default', name: '系统默认输出' }, ...devices], mode: 'shared', formats: ['APE', 'WAV', 'FLAC', 'ALAC', 'AIFF', 'MP3', 'AAC', 'OGG', 'OPUS', 'WV', 'DSF', 'DFF'], dsdPlayback: 'pcm' })
+        return json(response, 200, { decoderAvailable: !!decoder.ffmpeg, decoder: decoder.version ?? null, decoderError: decoder.error ?? null, nativeDriver: windowsBinary ? 'wasapi' : 'coreaudio', nativeAvailable: supported && !nativeError, nativeError, devices: [{ id: 'default', name: '系统默认输出' }, ...devices], mode: 'shared', formats: ['APE', 'WAV', 'FLAC', 'ALAC', 'AIFF', 'MP3', 'AAC', 'OGG', 'OPUS', 'WV', 'DSF', 'DFF'], dsdPlayback: 'pcm' })
       }
       const prepare = /^\/api\/audio\/prepare\/([a-zA-Z0-9-]+)$/.exec(route)
       const decodedAudio = /^\/api\/decoded-audio\/([a-zA-Z0-9-]+)$/.exec(route)
@@ -590,14 +695,20 @@ export async function createMusicServer({
         try { return json(response, 200, { playlist: await playlists.removeTrack(playlistTracks[1], playlistTracks[2]) }) }
         catch (error) { return json(response, 400, { error: error.message }) }
       }
+      if (route === '/api/online/qq/stream' || route === '/api/online/netease/stream') {
+        output.watchOpening(url, response)
+        if (response.writableEnded) return
+      }
       // —— 在线音源：QQ 音乐（转发给本地 sidecar） ——
       if (route.startsWith('/api/online/qq/')) {
-        return qq.handle(request, response, route)
+        return await qq.handle(request, response, route)
       }
       if (route.startsWith('/api/online/netease/')) {
         try {
           return await netease.handle(request, response, route, (status, data) => json(response, status, data))
         } catch (error) {
+          if (response.destroyed || response.writableEnded) return
+          if (response.headersSent) return response.destroy()
           return json(response, 502, { error: error.message })
         }
       }
@@ -808,7 +919,7 @@ export async function createMusicServer({
         store.assertNoIntroductionImport()
         const roots = value.roots === undefined ? undefined : safeRootList(value.roots)
         const stateOnly = url.searchParams.get('view') === 'state'
-        void store.scan({ roots, stateOnly: true }).catch(() => {})
+        void store.scan({ roots, stateOnly: true, mode: ['rebuild','check'].includes(value.mode) ? value.mode : 'quick' }).catch(() => {})
         return json(response, 202, stateOnly ? store.state() : store.snapshot())
       }
       if (route === '/api/genre-rules' && get) {
@@ -898,7 +1009,8 @@ export async function createMusicServer({
       }
       // ---- 按列懒加载：摘要 / 单专辑 / 搜索 / 分列曲目 ----
       if (route === '/api/library/summary' && get) {
-        return json(response, 200, store.summarySnapshot())
+        await store.reloadRules()
+        return json(response, 200, store.snapshot(true, url.searchParams.get('since')))
       }
       if (route === '/api/library/track-index' && get) {
         const offset = Number(url.searchParams.get('offset') ?? 0)
@@ -951,11 +1063,12 @@ export async function createMusicServer({
       else response.destroy()
     }
   })
-  server.once('close', () => { decoder.dispose(); output.dispose() })
+  if (!providedStore) store.startWatching()
+  server.once('close', () => { store.watcher?.close(); if (!providedStore) void store.closeParsers(); replayGain.dispose(); decoder.dispose(); output.dispose() })
   server.requestTimeout = 30_000
   if (autoScan) server.once('listening', () => {
     if (!store.shouldAutoScan()) { console.log('曲库索引仍然新鲜，跳过启动扫描'); return }
-    void store.scan({ stateOnly: true }).catch(() => {})
+    void store.scan({ stateOnly: true, mode: 'quick' }).catch(() => {})
   })
   return { server, store, decoder, output }
 }

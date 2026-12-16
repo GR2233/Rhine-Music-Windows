@@ -13,7 +13,7 @@ const allowed = new Set(allowedSourceFiles)
 const sourceDirectories = new Set(allowedSourceFiles.flatMap(file => {
   const parts = file.split('/'); return parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join('/'))
 }))
-const localOnlyDirectories = new Set(['node_modules', '.git', '.tools', 'release'])
+const localOnlyDirectories = new Set(['node_modules', '.git', '.tools', 'release', 'native/windows/bin', 'qq-api/node_modules'])
 const publicFiles = allowedSourceFiles.filter(file => file.startsWith('public/'))
 const publicPaths = new Set(publicFiles.map(file => file.slice('public/'.length)))
 // Every reviewed entry must exist. Deleted historical files cannot remain as
@@ -76,7 +76,7 @@ export async function inspectDistribution(root, { requireDist = true } = {}) {
     for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name
       if (/[^\S ]|[\x00-\x1f\x7f]/.test(entry.name)) { fail(relative, '文件名含控制字符'); continue }
-      if (kind === 'source' && !prefix && localOnlyDirectories.has(entry.name)) { omittedDirectories.push(entry.name); continue }
+      if (kind === 'source' && entry.isDirectory() && localOnlyDirectories.has(relative)) { omittedDirectories.push(relative); continue }
       if (kind === 'source' && !prefix && entry.name === 'dist') continue
       if (entry.isSymbolicLink()) { fail(relative, '不允许符号链接'); continue }
       if (entry.name === '.DS_Store' && kind === 'source') continue

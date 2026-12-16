@@ -1,3 +1,4 @@
+import { fetchDirect } from './online-network.mjs'
 /**
  * 新歌元数据核对：按「歌名 + 歌手」在 QQ 音乐查专辑与发行年份。
  * 只返回高置信度结果（歌名完全一致且歌手对得上），查不到就返回 null。
@@ -45,7 +46,7 @@ async function json(url, options = {}, timeout = 15000) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeout)
   try {
-    const response = await fetch(url, { ...options, headers: { ...UA, ...(options.headers ?? {}) }, signal: controller.signal })
+    const response = await fetchDirect(url, { ...options, headers: { ...UA, ...(options.headers ?? {}) }, signal: controller.signal })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     return await response.json()
   } finally {

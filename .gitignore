@@ -62,3 +62,9 @@ reference/typing-original.wav
 
 # Local wheel navigation browser profile and test output
 /rhine-wheel-test-*/
+/native/windows/bin/
+
+# Local SQLite library and transaction files
+*.sqlite
+*.sqlite-*
+*.sqlite.*.tmp

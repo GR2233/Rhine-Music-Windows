@@ -4,6 +4,10 @@ export interface GeneratedCoverMetadata { id?: string; title: string; artist?: s
 type CachedCover = { canvas: HTMLCanvasElement; dataUrl?: string };
 const cache = new Map<string, CachedCover>();
 const maxCachedCovers = 24;
+
+// Standalone source canvases can be regenerated. Painted shelf pixels and DOM
+// data URLs live independently of this cache.
+export function releaseGeneratedCovers() { cache.clear(); }
 let fontsReady: Promise<void> | undefined;
 
 /** Prefer stable font metrics without letting a stalled font block startup. */

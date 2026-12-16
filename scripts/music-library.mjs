@@ -1,6 +1,9 @@
+import { LibraryWatch, changedScope } from './library-watch.mjs'
+import { LibraryDatabase, legacyIndex } from './library-database.mjs'
 import { LibraryIndex } from './library-index.mjs'
 import { createHash, randomUUID } from 'node:crypto'
-import { promises as fs } from 'node:fs'
+import { promises as fs, createReadStream } from 'node:fs'
+import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { parseFile } from 'music-metadata'
 import { needsDffRepair, readMetadata } from './metadata-parser.mjs'
@@ -29,7 +32,7 @@ const METADATA_VERSION = 5
 // v4 adds indexable extensions and derives PCM routes in snapshot(); tag extraction
 // is unchanged from v3. Reuse those parsed fields without rereading every source.
 // Older schemas still need the metadata/credits migration introduced in v3.
-const COMPATIBLE_METADATA_VERSIONS = new Set([3, METADATA_VERSION])
+const COMPATIBLE_METADATA_VERSIONS = new Set([3, 4, METADATA_VERSION])
 const creditsIdentity = (album) => hash(JSON.stringify(album.tracks.map((track) => [track.id, track.title, track.artist, track.duration, track._common?.album, track._fingerprint])))
 
 export const DEFAULT_RULES = {
@@ -139,8 +142,14 @@ export function resolveGenre(album, rules) {
 
 export function safeRootList(roots) {
   if (!Array.isArray(roots) || roots.length > 64 || roots.some((root) => typeof root !== 'string' || !path.isAbsolute(root) || root.includes('\0'))) throw new Error('音乐目录必须是绝对路径数组（最多 64 个）')
-  // Nested roots would scan the same album twice; keep the highest selected root.
-  return unique(roots.map((root) => path.resolve(root))).filter((root, _, all) => !all.some((parent) => parent !== root && root.startsWith(`${parent}${path.sep}`)))
+  // Handle drive roots, trailing separators and case aliases without rewriting IDs.
+  const resolved = unique(roots.map(root => path.resolve(root)))
+  return resolved.filter((root,i)=>!resolved.some((parent,j)=>{
+    if (i === j) return false
+    const relative = path.relative(parent,root)
+    if (!relative) return j < i
+    return !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..'
+  }))
 }
 
 function audioMime(file) {
@@ -165,7 +174,7 @@ function coverRank(file) {
 }
 
 // 每个目录只枚举一次。只向直接上级报告封面子目录里的明确封面。
-export async function walkAlbums(root, excluded = new Set(), signal = undefined, onProgress = undefined, layout = 'deep') {
+export async function walkAlbums(root, excluded = new Set(), signal = undefined, onProgress = undefined, layout = 'deep', scope = null, onEntries = null) {
   const skipped = []
   const unreadable = []
   const unknownExtensions = new Map()
@@ -265,13 +274,22 @@ export async function walkAlbums(root, excluded = new Set(), signal = undefined,
       if (!entry.isDirectory()) continue
       if (entry.name.startsWith('.')) { noteSkipped({ path: target, reason: 'hidden' }); continue }
       if (excluded.has(entry.name)) { noteSkipped({ path: target, reason: 'excluded' }); continue }
-      children.push(target)
+      if (!scope || scope.descend(folder,target)) children.push(target)
     }
     abortIfNeeded(signal)
-    const nested = await Promise.all(children.map((target) => visit(target)))
+    const nested = []
+    // Bound outstanding promises even in directories with 100,000 children.
+    for (let offset = 0; offset < children.length; offset += walkConcurrency * 4) {
+      const batch = children.slice(offset, offset + walkConcurrency * 4)
+      const settled = await Promise.allSettled(batch.map(visit))
+      for (const result of settled) {
+        if (result.status === 'rejected') throw result.reason
+        nested.push(result.value)
+      }
+    }
     abortIfNeeded(signal)
     const local = []
-    if (tracks.length) {
+    if (tracks.length && (!scope || scope.includes(folder))) {
       if (singles) {
         // 仅匹配音频文件本名，不能让一张公共图片覆盖整列单曲。
         const byName = new Map()
@@ -288,6 +306,7 @@ export async function walkAlbums(root, excluded = new Set(), signal = undefined,
         local.push({ folder, tracks, cover: preferred, fallbackCover: artwork.get(artFolder) ?? other })
       }
     }
+    if (local.length && onEntries) await onEntries(local)
     for (const branch of nested) {
       for (const entry of branch) local.push(entry)
     }
@@ -307,6 +326,26 @@ export async function walkAlbums(root, excluded = new Set(), signal = undefined,
       .slice(0, 12)
       .map(([ext, count]) => ({ ext, count })),
   }
+}
+
+// Both streams come from the same depth-first, numerically sorted directory walk.
+function mergeFolderOrder(kept, changed) {
+  const result = []
+  let pos = 0
+  function compare(a,b) {
+    if (a.folder === b.folder) return 0
+    const left = a.folder.split(path.sep), right = b.folder.split(path.sep)
+    for (let i=0;i<Math.min(left.length,right.length);i++) {
+      if (left[i] !== right[i]) return titleCollator.compare(left[i],right[i])
+    }
+    return left.length-right.length
+  }
+  for (const album of kept) {
+    while (pos<changed.length && compare(changed[pos],album)<0) result.push(changed[pos++])
+    result.push(album)
+  }
+  while (pos<changed.length) result.push(changed[pos++])
+  return result
 }
 
 const albumEntryId = (entry) => `album-${hash(entry.singleFile ?? entry.folder)}`
@@ -457,6 +496,10 @@ function restoreFolderLayout(index, indexNeedsRecovery) {
 function groupLegacyFolder(album, mode, category) {
   const tracks = album.tracks ?? []
   if (!tracks.length) return []
+  // A whole legacy album already has artist, release IDs and credits. Only
+  // reset inherited fields when actually splitting the folder across cards.
+  if (mode === 'folder' && (tracks.length === 1 || tracks.every(track => track.artist === tracks[0].artist)))
+    return [album]
   const base = { ...album, rawGenres: [category], _localGenres: [category] }
   // `album._cover` is the folder's first embedded artwork. When one folder turns
   // into several cards, lending it to every card is exactly how unrelated albums
@@ -618,8 +661,9 @@ class MetadataPool {
 }
 
 export class MusicLibraryStore {
-  constructor({ dataDir, defaultRoots = [], metadataParser = parseFile, fetcher = globalThis.fetch, musicBrainzContact = process.env.MUSICBRAINZ_CONTACT, introductionProvider, creditsProvider, albumLayout = 'deep', onChange = () => {} }) {
+  constructor({ dataDir, sqlite = false, defaultRoots = [], metadataParser = parseFile, fetcher = globalThis.fetch, musicBrainzContact = process.env.MUSICBRAINZ_CONTACT, introductionProvider, creditsProvider, albumLayout = 'deep', onChange = () => {} }) {
     this.dataDir = path.resolve(dataDir)
+    this.sqlite = sqlite
     this.albumLayout = albumLayout
     this.defaultRoots = defaultRoots
     this.parseFile = metadataParser
@@ -667,7 +711,21 @@ export class MusicLibraryStore {
     }
     this.musicBrainzContact = this.config.musicBrainzContact || this.environmentContact
     this.config.roots = safeRootList(this.config.roots)
-    this.index = await readJson(path.join(this.dataDir, 'library-index.json'), this.index)
+    const oldFile = path.join(this.dataDir, 'library-index.json')
+    let stored
+    if (this.sqlite) {
+      let sqlite
+      try { sqlite = await import('node:sqlite') }
+      catch (error) {
+        if (await exists(path.join(this.dataDir,'library.sqlite'))) throw error
+      }
+      if (sqlite) {
+        this.database = new LibraryDatabase(this.dataDir, sqlite.DatabaseSync)
+        stored = await this.database.load()
+      }
+    }
+    this.index = stored ?? await legacyIndex(oldFile, this.index)
+    if (this.index.version !== 1 || !Array.isArray(this.index.albums)) throw Error('旧索引格式错误，已保留原件')
     // 诊断报告单独存一份，不能只留在内存：重启或更新后设置页仍要能解释上次扫描。
     const savedScan = await readJson(path.join(this.dataDir, SCAN_REPORT_NAME), null)
     if (savedScan?.diagnostics) {
@@ -685,11 +743,12 @@ export class MusicLibraryStore {
     let useJournal = true
     try {
       const [indexStat, journalStat] = await Promise.all([
-        fs.stat(path.join(this.dataDir, 'library-index.json')),
+        fs.stat(stored ? this.database.file : oldFile),
         fs.stat(path.join(this.dataDir, JOURNAL_NAME)),
       ])
-      useJournal = journalStat.mtimeMs > indexStat.mtimeMs + 1000
+      useJournal = journalStat.mtimeMs >= indexStat.mtimeMs
     } catch { /* 索引或日志不存在：有日志就尝试恢复 */ }
+    if (stored?.interrupted) this.interruptedScan = stored.interrupted
     const recovered = useJournal ? await this.recoverFromJournal() : []
     if (recovered.length) {
       const byId = new Map((this.index.albums ?? []).map((album) => [album.id, album]))
@@ -706,7 +765,7 @@ export class MusicLibraryStore {
         tracks: albums.reduce((total, album) => total + (album.tracks?.length ?? 0), 0),
         savedAt: null,
       }
-    } else if (!this.index.albums?.length) {
+    } else if (!stored && !this.index.albums?.length) {
       const checkpoint = await readJson(path.join(this.dataDir, 'library-index.partial.json'), null)
       if (checkpoint?.albums?.length) {
         this.index = checkpoint
@@ -731,6 +790,20 @@ export class MusicLibraryStore {
       try { await fs.copyFile(original, backup, fs.constants.COPYFILE_EXCL) }
       catch (error) { if (error.code !== 'EEXIST' && error.code !== 'ENOENT') throw error }
     }
+    if (this.database && !stored) {
+      try {
+        if (this.interruptedScan) this.index.interrupted = this.interruptedScan
+        await this.database.save(this.index, null, true)
+        this.justMigrated = this.index.albums.length > 0
+      } catch (error) {
+        if (await exists(this.database.file)) throw error
+        // Preserve the only good snapshot on migration failure.
+        this.database = null
+        this.migrationError = '曲库迁移失败，旧索引已保留。请检查可用空间和目录权限。'
+        this.scanStatus.error = this.migrationError
+      }
+    }
+    if (this.interruptedScan) this.scanStatus.stopped = true
     this.rules = validateRules(await readJson(path.join(this.dataDir, 'genre-rules.json'), DEFAULT_RULES))
     // 应用内编辑的专辑信息（只覆盖展示，不改音频文件）
     this.albumMeta = await readJson(path.join(this.dataDir, 'album-meta.json'), {})
@@ -745,10 +818,11 @@ export class MusicLibraryStore {
   /** 从增量日志恢复已扫描的专辑；坏行直接跳过，文件不存在返回空。 */
   async recoverFromJournal() {
     const file = path.join(this.dataDir, JOURNAL_NAME)
-    let text
-    try { text = await fs.readFile(file, 'utf8') } catch { return [] }
+    try { await fs.access(file) } catch (error) { if (error.code === 'ENOENT') return []; throw error }
     const byId = new Map()
-    for (const line of text.split('\n')) {
+    const stream = createReadStream(file,{encoding:'utf8'})
+    const lines = createInterface({ input:stream, crlfDelay:Infinity })
+    for await (const line of lines) {
       if (!line.trim()) continue
       try {
         const entry = JSON.parse(line)
@@ -782,7 +856,14 @@ export class MusicLibraryStore {
     return this.journalChain
   }
 
-  saveIndex() {
+  saveIndex(dirty) {
+    if (this.migrationError) return Promise.reject(Error(this.migrationError))
+    if (this.database) {
+      const index = this.index
+      const byAlbum = dirty && this.catalogCache?.index === index ? this.catalogCache.byAlbum : null
+      this.saveChain = this.saveChain.catch(() => {}).then(() => this.database.save(index, dirty, false, byAlbum))
+      return this.saveChain
+    }
     // 不再 structuredClone 整个索引（几十万首时会瞬时翻倍内存）。
     // 直接序列化成字符串再写盘：字符串是线性内存，且写入的是调用那一刻的内容。
     const text = JSON.stringify(this.index)
@@ -804,6 +885,7 @@ export class MusicLibraryStore {
   }
 
   assertNoIntroductionImport() {
+    if (this.migrationError) throw Object.assign(Error(this.migrationError), {status: 503})
     if (this.introductionImportRunning) throw Object.assign(new Error('正在写入 AI 整理的介绍，请完成后再操作'), { status: 409 })
     if (this.introductionReconcileRunning) throw Object.assign(new Error('正在重新核对旧介绍结果，请完成后再操作'), { status: 409 })
   }
@@ -867,8 +949,10 @@ export class MusicLibraryStore {
       const backup = `library-index.before-introductions-${importedAt.replaceAll(':', '-')}-${batchId}.json`
       // Both files use private permissions and atomic rename. Never change the
       // in-memory library until a backup and the new index have been written successfully.
-      await writeJsonAtomic(path.join(this.dataDir, backup), this.index)
-      await writeJsonAtomic(path.join(this.dataDir, 'library-index.json'), next)
+      if (this.database) await writeJsonAtomic(path.join(this.dataDir, backup), this.index, {compact:true})
+      else await fs.copyFile(path.join(this.dataDir, 'library-index.json'),path.join(this.dataDir,backup),fs.constants.COPYFILE_EXCL)
+      if (this.database) await this.database.save(next)
+      else await writeJsonAtomic(path.join(this.dataDir, 'library-index.json'), next)
       this.index = next
       // A failed view notification cannot turn a committed import into a
       // reported failure and invite an unnecessary second write.
@@ -952,6 +1036,10 @@ export class MusicLibraryStore {
         if (contact && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact) && !/^https?:\/\/\S+$/.test(contact)) throw new Error('请输入有效的联系邮箱或 http(s) 项目网址')
         next.musicBrainzContact = contact
       }
+      if (value.watchLibrary !== undefined) {
+        if (typeof value.watchLibrary !== 'boolean') throw Object.assign(Error('自动同步开关无效'),{status:400})
+        next.watchLibrary = value.watchLibrary
+      }
       if (value.autoScanOnStart !== undefined) {
         if (typeof value.autoScanOnStart !== 'boolean') throw Object.assign(new Error('启动自动扫描必须是布尔值'), { status: 400 })
         next.autoScanOnStart = value.autoScanOnStart
@@ -982,14 +1070,18 @@ export class MusicLibraryStore {
       this.config = next
       this.musicBrainzContact = next.musicBrainzContact || this.environmentContact
       if (value.shelves !== undefined || rootsChanged) this.onChange()
+      if (rootsChanged || value.watchLibrary !== undefined || value.excludedDirs !== undefined) this.watcher?.start()
       return next
     } finally { this.configUpdateCount -= 1 }
   }
 
   /** 启动时是否值得自动扫一遍：索引够新就跳过，避免每次开程序都遍历整库。 */
+  startWatching() { this.watcher?.close(); this.watcher = new LibraryWatch(this) }
+
   shouldAutoScan() {
-    if (!this.config.autoScanOnStart) return false
+    if (this.migrationError || !this.config.autoScanOnStart) return false
     if (this.interruptedScan) return true
+    if (this.justMigrated) return false
     const scannedAt = Date.parse(this.index.scannedAt ?? '')
     if (!Number.isFinite(scannedAt)) return true
     const minInterval = Number(process.env.RHINE_AUTO_SCAN_MIN_INTERVAL_MS ?? 3_600_000)
@@ -1018,6 +1110,7 @@ export class MusicLibraryStore {
       metadata: { ...this.metadataStatus },
       onlineEnabled: !!this.config.onlineEnabled,
       scanWorkers: this.config.scanWorkers ?? 2,
+      watchLibrary: !!this.config.watchLibrary,
       autoScanOnStart: !!this.config.autoScanOnStart,
       enrich: { ...this.enrichStatus },
       introductions: { ...this.introductionsStatus },
@@ -1052,6 +1145,7 @@ export class MusicLibraryStore {
         codec: track.codec, bitsPerSample: track.bitsPerSample, sampleRate: track.sampleRate,
         bitrate: track.bitrate, numberOfChannels: track.numberOfChannels, lossless: track.lossless,
         localDecodable: true,
+        ...(this.albumLayout === 'legacy' ? { decodedAudioUrl: '/api/decoded-audio/' + track.id } : {}),
       })),
       ...patch,
       producers: album.producers ?? [], offline: !!album.offline,
@@ -1134,7 +1228,7 @@ export class MusicLibraryStore {
       version: 1, ...views, revision: this.revision, sessionId: this.sessionId,
       roots: this.config.roots.map((root) => this.index.roots.find((entry) => entry.path === root) ?? { path: root, status: 'unscanned' }),
       shelves: (this.config.shelves ?? []).map((entry) => ({ ...entry })),
-      scan: { ...this.scanStatus }, polish: { ...(this.polishStatus ?? { running: false }) }, metadata: { ...this.metadataStatus }, onlineEnabled: !!this.config.onlineEnabled, scanWorkers: this.config.scanWorkers ?? 2, autoScanOnStart: !!this.config.autoScanOnStart, enrich: { ...this.enrichStatus },
+      scan: { ...this.scanStatus }, polish: { ...(this.polishStatus ?? { running: false }) }, metadata: { ...this.metadataStatus }, onlineEnabled: !!this.config.onlineEnabled, scanWorkers: this.config.scanWorkers ?? 2, watchLibrary: !!this.config.watchLibrary, autoScanOnStart: !!this.config.autoScanOnStart, enrich: { ...this.enrichStatus },
       introductions: { ...this.introductionsStatus },
       credits: { ...this.creditsStatus },
     }
@@ -1157,12 +1251,21 @@ export class MusicLibraryStore {
     return { albums, genres }
   }
 
-  async scan({ roots, stateOnly = false } = {}) {
+  async scan({ roots, stateOnly = false, mode = 'check' } = {}) {
     this.assertNoIntroductionImport()
     if (this.scanPromise) {
       await this.scanPromise
       return stateOnly ? this.state() : this.snapshot()
     }
+    const beforeScan = this.index
+    const changes = this.watcher?.take(mode === 'quick' && roots === undefined && !this.interruptedScan)
+    if (changes?.size === 0) {
+      this.watcher.trusted = true
+      return stateOnly ? this.state() : this.snapshot()
+    }
+    clearTimeout(this.releaseParsers)
+    const watchVersion = this.watcher?.version
+    this.rebuild = mode === 'rebuild'
     this.scanStatus = { running: true, stopping: false, startedAt: timestamp(), progress: { phase: 'walk', done: 0, total: 0 } }
     this.journalBuffer = []
     this.journalChain = Promise.resolve()
@@ -1173,6 +1276,10 @@ export class MusicLibraryStore {
     const reused = new WeakSet()
     this.scanPromise = (async () => {
       try {
+        if (this.database && this.interruptedScan) {
+          this.index.interrupted = this.interruptedScan
+          await this.saveIndex()
+        }
         try { await fs.rm(this.journalPath(), { force: true }) } catch { /* 旧日志清不掉也不影响本次 */ }
         if (roots !== undefined) await this.updateConfig({ roots })
         await this.reloadRules()
@@ -1182,6 +1289,12 @@ export class MusicLibraryStore {
         for (const root of this.config.roots) {
           const previous = this.index.albums.filter((album) => album._root === root)
           const rootStartedAt = Date.now()
+          if (changes && !changes.has(root)) {
+            for (const album of previous) { reused.add(album); nextAlbums.push(album) }
+            nextRoots.push(this.index.roots.find(r=>r.path===root) ?? {path:root,status:'online'})
+            continue
+          }
+          const scope = changes ? changedScope(root, changes.get(root), artworkDirs) : null
           if (this.scanAbort?.signal.aborted) {
             for (const album of previous) nextAlbums.push({ ...album, offline: !!album.offline })
             nextRoots.push({ path: root, status: 'online' })
@@ -1191,11 +1304,32 @@ export class MusicLibraryStore {
           try {
             const stat = await fs.stat(root)
             if (!stat.isDirectory()) throw new Error('根目录不是文件夹')
-            // Finish enumeration before replacing anything: partial permission
-            // failures must never masquerade as deletions.
-            const walk = await walkAlbums(root, new Set(this.config.excludedDirs ?? []), this.scanAbort?.signal, (count) => {
+            // On cold scans parse completed directories while the walker enumerates
+            // siblings. Only publish the replacement once enumeration succeeds.
+            const folderStats = new Map()
+            const folderConcurrency = Math.max(1, Math.min(16, Number(process.env.RHINE_FOLDER_CONCURRENCY || (root.startsWith('\\\\') ? 2 : this.config.scanWorkers * 2 || 4))))
+            const pendingReads = new Set()
+            const cold = this.database && this.albumLayout === 'deep' && !previous.length
+            let failure
+            const scheduleEntries = async entries => {
+              for (const entry of entries) {
+                while (pendingReads.size >= folderConcurrency) await Promise.race(pendingReads)
+                if (failure || this.scanAbort.signal.aborted) break
+                const task = this.readAlbum(root,entry,null,null,folderStats,reused).then(async album=>{
+                  entry.parsed = album
+                  setFolderIdentity(album)
+                  await this.queueJournal(album)
+                }).catch(error=>{ failure ??= error }).finally(()=>pendingReads.delete(task))
+                pendingReads.add(task)
+              }
+            }
+            let walk
+            try { walk = await walkAlbums(root, new Set(this.config.excludedDirs ?? []), this.scanAbort?.signal, (count) => {
               this.scanStatus.progress = { phase: 'walk', done: count, total: 0, folders: count }
-            }, this.albumLayout)
+            }, this.albumLayout, scope, cold ? scheduleEntries : null)
+            } finally { await Promise.all(pendingReads) }
+            if (failure) throw failure
+            if (walk.unreadableTotal) throw Object.assign(Error('部分子目录不可读，已保留该音乐库原有记录'),{code:'EACCES'})
             const folders = walk.folders
             const totalTracks = folders.reduce((total, folder) => total + folder.tracks.length, 0)
             this.scanStatus.progress = { phase: 'read', done: 0, total: totalTracks }
@@ -1210,11 +1344,9 @@ export class MusicLibraryStore {
             }
             const categories = new Set(folders.filter(entry => entry.folder !== root).map(entry => categoryOf(root, entry.folder)))
             await this.ensureCategories([...categories])
-            const folderStats = new Map()
             const grouping = ['album', 'track'].includes(this.config.grouping) ? this.config.grouping : 'folder'
             // 「一首一个文件夹」的曲库里，逐文件夹串行读完全等不到并行：
             // 每个文件夹都要 readdir + stat，机械盘上是几十毫秒。这里按文件夹并发。
-            const folderConcurrency = Math.max(1, Math.min(16, Number(process.env.RHINE_FOLDER_CONCURRENCY || 4)))
             const readFolders = new Array(folders.length)
             let folderCursor = 0
             const signal = this.scanAbort?.signal
@@ -1224,9 +1356,28 @@ export class MusicLibraryStore {
                 const position = folderCursor++
                 if (position >= folders.length) return
                 const folder = folders[position]
+                if (folder.parsed) {
+                  readFolders[position] = folder.parsed
+                  this.scanStatus.progress.done += folder.tracks.length
+                  continue
+                }
+                const old = previousById.get(albumEntryId(folder))
+                if (!this.rebuild) {
+                  if (old && old.tracks.length === folder.tracks.length) {
+                    // Directory mtime does not change on in-place tag edits.
+                    const byPath = old.tracks.length > 1 ? new Map(old.tracks.map(t=>[t._path,t])) : null
+                    for (const file of folder.tracks) {
+                      abortIfNeeded(signal)
+                      const track = byPath ? byPath.get(file) : old.tracks[0]
+                      if (!track || track._path !== file) { folder.changed = true; break }
+                      const info = await fs.stat(file)
+                      if (track._fingerprint !== String(info.size)+':'+info.mtimeMs) { folder.changed = true; break }
+                    }
+                  }
+                }
                 readFolders[position] = await this.readAlbum(
                   root, folder,
-                  previousById.get(albumEntryId(folder)),
+                  old,
                   previousByFolder.get(folder.folder), folderStats, reused,
                 )
                 // 增量日志：只追加这一张专辑，不再周期性重写整份索引。
@@ -1234,10 +1385,12 @@ export class MusicLibraryStore {
                 if (this.albumLayout === 'deep' && !reused.has(album)) setFolderIdentity(album)
                 // Cached albums already exist in the committed index. After an
                 // interruption some may only exist in the previous journal.
-                if (this.interruptedScan || !reused.has(album)) await this.queueJournal(album)
+                if ((!this.database && this.interruptedScan) || !reused.has(album)) await this.queueJournal(album)
               }
             }
-            await Promise.all(Array.from({ length: Math.min(folderConcurrency, folders.length) }, folderWorker))
+            const workers = await Promise.allSettled(Array.from({ length: Math.min(folderConcurrency, folders.length) }, folderWorker))
+            const rejected = workers.find(result=>result.status==='rejected')
+            if (rejected) throw rejected.reason
             const splitCards = []
             const scannedAlbums = []
             for (let position = 0; position < folders.length; position += 1) {
@@ -1268,12 +1421,21 @@ export class MusicLibraryStore {
               }
             }))
             let rootAlbums = scannedAlbums
+            if (scope && !signal?.aborted) {
+              const kept = previous.filter(album => !scope.includes(album.folder))
+              for (const album of kept) reused.add(album)
+              rootAlbums = mergeFolderOrder(kept, scannedAlbums)
+            }
             if (signal?.aborted) {
               // 中途终止：已扫到的覆盖旧数据，没扫到的继续沿用上次结果。
               const scannedIds = new Set(scannedAlbums.map((album) => album.id))
               const kept = previous.filter((album) => !scannedIds.has(album.id))
               rootAlbums = kept.concat(scannedAlbums)
             }
+            if (mode === 'quick' && (previous.length >= 100 && rootAlbums.length < previous.length / 2 ||
+                previous.reduce((count,a)=>count+a.tracks.length,0) >= 1000 &&
+                rootAlbums.reduce((count,a)=>count+a.tracks.length,0) < previous.reduce((count,a)=>count+a.tracks.length,0)/2))
+              throw Error('检测到大量文件消失，已保留索引。请确认磁盘连接后执行检查音乐库。')
             for (const album of rootAlbums) nextAlbums.push(album)
             nextRoots.push({ path: root, status: 'online' })
             diagnostics.push({
@@ -1335,8 +1497,12 @@ export class MusicLibraryStore {
         // 下一次启动会把日志合并进主索引，已扫到的进度不会丢。
         await this.flushJournal()
         if (!stopped) {
-          await this.saveIndex()
+          const dirty = this.database && !this.interruptedScan
+            ? new Set(nextAlbums.filter(album => !reused.has(album)).map(album => album.id)) : undefined
+          await this.saveIndex(dirty)
           try { await fs.rm(this.journalPath(), { force: true }) } catch { /* 保留也不影响下次扫描 */ }
+          if (this.watcher?.active && this.watcher.version === watchVersion && !this.watcher.failed && nextRoots.every(r=>r.status==='online')) this.watcher.trusted = true
+          this.justMigrated = false
           this.interruptedScan = undefined
           try { await fs.unlink(path.join(this.dataDir, 'library-index.partial.json')) } catch { /* 没有就算了 */ }
           this.scanStatus.finishedAt = timestamp()
@@ -1349,9 +1515,23 @@ export class MusicLibraryStore {
             savedAt: null,
           }
         }
+        if (stopped && this.database) {
+          // The walker may have stopped before returning its partially parsed entries.
+          const completed = await this.recoverFromJournal()
+          if (completed.length) {
+            const byId = new Map(nextAlbums.map(a=>[a.id,a]))
+            for (const album of completed) byId.set(album.id,album)
+            this.index.albums = [...byId.values()]
+            this.interruptedScan.albums = byId.size
+            this.interruptedScan.tracks = this.index.albums.reduce((n,a)=>n+a.tracks.length,0)
+          }
+          this.index.interrupted = this.interruptedScan
+          await this.saveIndex()
+        }
         this.scanStatus.diagnostics = diagnostics
         try { await this.saveScanReport() } catch { /* 诊断落盘失败不影响曲库 */ }
       } catch (error) {
+        if (this.database) this.index = beforeScan
         this.scanStatus.error = error.message
         this.scanStatus.finishedAt ??= timestamp()
         try { await this.saveScanReport() } catch { /* 诊断落盘失败不影响曲库 */ }
@@ -1359,10 +1539,28 @@ export class MusicLibraryStore {
         this.scanStatus.running = false
         this.scanStatus.stopping = false
         this.scanPromise = null
+        // Share the worker pool across copy bursts but not a whole listening session.
+        if (this.metadataPool) {
+          this.releaseParsers = setTimeout(() => {
+            if (!this.scanPromise && !this.metadataPool?.pending.size) void this.closeParsers()
+          },30000)
+          this.releaseParsers.unref()
+        }
         const canReuse = !this.scanStatus.error && !this.scanStatus.stopped &&
           this.rules === originalRules && base === this.sessionId + '/' + this.revision
-        this.onChange()
-        if (canReuse) this.scanDelta = { base, reused }
+        // A verification with no differences must not invalidate the catalog,
+        // hydrated track list, selection, or trigger a full summary download.
+        const same = this.database && canReuse && !this.interruptedScan &&
+          beforeScan.albums.length === this.index.albums.length &&
+          this.index.albums.every((album,i)=>album === beforeScan.albums[i]) &&
+          JSON.stringify(beforeScan.roots) === JSON.stringify(this.index.roots)
+        if (same) {
+          beforeScan.scannedAt = this.index.scannedAt
+          delete beforeScan.interrupted
+          this.index = beforeScan
+          this.database.loaded = beforeScan
+        } else this.onChange()
+        if (canReuse && !same) this.scanDelta = { base, reused }
       }
     })()
     await this.scanPromise
@@ -1484,6 +1682,13 @@ export class MusicLibraryStore {
     return this.metadataPromise
   }
 
+  async closeParsers() {
+    clearTimeout(this.releaseParsers)
+    const pool = this.metadataPool
+    this.metadataPool = null
+    await pool?.close()
+  }
+
   /** 按当前设置解析标签：1 线程时直接在主线程跑，>1 时走 worker 池。 */
   async parseMetadata(file, options) {
     // 终止后不要再新建解析池：否则正在排队的 readOne 会在 close 之后
@@ -1576,7 +1781,7 @@ export class MusicLibraryStore {
       return album._cover?.version === fallback?.version
     }
     // 分组模式下同一文件夹会对应多张卡片，所以按文件夹合并出完整曲目列表再判断。
-    if (!entry.singleFile && previousFolderAlbums?.length && (previousFolderAlbums.length > 1 || !previous) && folderMtime !== undefined) {
+    if (!this.rebuild && !entry.changed && !entry.singleFile && previousFolderAlbums?.length && (previousFolderAlbums.length > 1 || !previous) && folderMtime !== undefined) {
       const sample = previousFolderAlbums[0]
       const signatureMatches = sample._filesSignature === filesSignature &&
         (sample._folderTrackCount ?? sample.tracks?.length ?? -1) === entry.tracks.length
@@ -1608,7 +1813,8 @@ export class MusicLibraryStore {
       }
     }
     if (
-      previous &&
+      previous && !this.rebuild && !entry.changed &&
+      (this.albumLayout !== 'legacy' || previous.tracks.every(t=>COMPATIBLE_METADATA_VERSIONS.has(t._metadataVersion))) &&
       folderMtime !== undefined &&
       typeof previous._folderMtime === 'number' &&
       Math.abs(previous._folderMtime - folderMtime) < 1 &&
@@ -1664,11 +1870,11 @@ export class MusicLibraryStore {
     // 每首歌的读取互相独立，按小并发池跑，避免几万首时完全串行
     const readOne = async (file, wantsCover) => {
       abortIfNeeded(this.scanAbort?.signal)
-      if (this.scanStatus?.progress) this.scanStatus.progress.done += 1
+      if (this.scanStatus?.progress?.phase === 'read') this.scanStatus.progress.done += 1
       const stat = await fs.stat(file)
       abortIfNeeded(this.scanAbort?.signal)
       const fingerprint = `${stat.size}:${stat.mtimeMs}`
-      const old = previousByPath.get(file)
+      const old = this.rebuild ? undefined : previousByPath.get(file)
       const trackId = `track-${hash(file)}`
       const override = this.trackMeta?.[trackId]
       const applyOverride = (track) => {
@@ -1732,9 +1938,14 @@ export class MusicLibraryStore {
     // 按文件名顺序读取到第一张可用内嵌封面为止。命中后其余曲目并行跳过图片。
     // 封面检查与标签读取共用一次解析，已检查过且没有图片的文件也能命中缓存。
     while (!cover && cursor < entry.tracks.length) {
-      const result = await readOne(entry.tracks[cursor], true)
-      results[cursor++] = result
-      cover = result.embedded
+      // Keep first-cover priority. After the first miss, bound parallel probes
+      // by the configured parser pool even for a huge folder without artwork.
+      const width = cursor === 0 ? 1 : this.config.scanWorkers || 2
+      const batch = await Promise.all(entry.tracks.slice(cursor,cursor+width).map(file=>readOne(file,true)))
+      for (const result of batch) {
+        results[cursor++] = result
+        cover ??= result.embedded
+      }
     }
     const parallel = Math.max(1, Math.min(8, Number(process.env.RHINE_SCAN_CONCURRENCY || 4)))
     const workers = Array.from({ length: Math.min(parallel, entry.tracks.length - cursor) }, async () => {
@@ -1941,21 +2152,24 @@ export class MusicLibraryStore {
       // 每补完一批才落盘一次：索引是整份重写，逐张写会把在线补全拖成几十分钟
       const batchSize = 20
       let pending = 0
+      let changedIds = new Set()
       try {
         for (const album of selected) {
           if (signal?.aborted) break
           await this.enrichAlbum(album, { includeIntroduction })
           this.enrichStatus.completed += 1
+          changedIds.add(album.id)
           pending += 1
           if (pending >= batchSize) {
             pending = 0
-            await this.saveIndex()
+            await this.saveIndex(changedIds)
+            changedIds = new Set()
           }
           this.onChange()
         }
       } catch (error) { this.enrichStatus.error = error.message }
       finally {
-        if (pending) { try { await this.saveIndex() } catch { /* 落盘失败不影响已完成的进度 */ } }
+        if (pending) { try { await this.saveIndex(changedIds) } catch { /* 落盘失败不影响已完成的进度 */ } }
         this.enrichStatus.running = false
         this.enrichPromise = null
       }
@@ -1998,7 +2212,7 @@ export class MusicLibraryStore {
             } })
           } catch (error) { result = { status: 'error', error: error.message, retryAt: error.retryAt } }
           if (!['matched', 'partial', 'not-found', 'uncertain', 'error'].includes(result?.status)) result = { status: 'error', error: '制作资料来源返回无效状态' }
-          const current = this.index.albums.find((entry) => entry.id === album.id && this.config.roots.includes(entry._root))
+          const current = this.catalog().byAlbum.get(album.id)
           let before, outcome
           if (current && creditsIdentity(current) === album.identity) {
             before = { producers: current.producers, lookup: current.creditsLookup }
@@ -2030,7 +2244,7 @@ export class MusicLibraryStore {
           this.creditsStatus.completed += 1
           if (result.error) this.creditsStatus.error = result.error
           consecutiveFailures = result.status === 'error' ? consecutiveFailures + 1 : 0
-          try { await this.saveIndex() }
+          try { await this.saveIndex(new Set([current.id])) }
           catch (error) {
             if (before) {
               current.producers = before.producers
@@ -2079,6 +2293,7 @@ export class MusicLibraryStore {
       await Promise.resolve()
       let consecutiveFailures = 0
       let introducedSinceSave = 0
+      let changedIds = new Set()
       try {
         for (const album of selected) {
           this.introductionsStatus.currentAlbum = album.title
@@ -2087,7 +2302,8 @@ export class MusicLibraryStore {
           try { result = await this.introductionProvider.lookup(album) }
           catch (error) { result = { status: 'error', checkedAt: timestamp(), error: error.message } }
           if (!['matched', 'not-found', 'uncertain', 'error'].includes(result?.status)) result = { status: 'error', checkedAt: timestamp(), error: '专辑介绍来源返回无效状态' }
-          const current = this.index.albums.find((entry) => entry.id === album.id)
+          const current = this.catalog().byAlbum.get(album.id)
+          changedIds.add(album.id)
           if (current && !hasExternalIntroduction(current) && current.title === album.title && current.artist === album.artist && current.year === album.year) {
             current.introduction = { status: result.status, checkedAt: result.checkedAt ?? timestamp(), ...(result.error ? { error: result.error } : {}), ...(result.candidateUrl ? { candidateUrl: result.candidateUrl } : {}) }
             if (result.status === 'matched' && result.description && result.descriptionSource?.url) {
@@ -2108,7 +2324,8 @@ export class MusicLibraryStore {
           introducedSinceSave += 1
           if (introducedSinceSave >= 20) {
             introducedSinceSave = 0
-            await this.saveIndex()
+            await this.saveIndex(changedIds)
+            changedIds = new Set()
           }
           this.onChange()
           if (consecutiveFailures >= 3 && this.introductionsStatus.completed < selected.length) {
@@ -2117,7 +2334,7 @@ export class MusicLibraryStore {
           }
         }
         // 正常结束或连续失败提前停止时，保存最后不足 20 张的结果。
-        if (introducedSinceSave) await this.saveIndex()
+        if (introducedSinceSave) await this.saveIndex(changedIds)
       } catch (error) { this.introductionsStatus.error = `更新未完成：${error.message}` }
       finally {
         this.introductionsStatus.running = false

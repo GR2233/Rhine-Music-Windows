@@ -33,7 +33,7 @@ export function pcmWaveFrames(data: ArrayBuffer): { frames: number; channels: nu
   return { frames: samples / align, channels, sampleRate };
 }
 
-type Slot = { track: MusicTrack; buffer: AudioBuffer; source?: AudioBufferSourceNode; start: number; offset: number };
+type Slot = { level?: GainNode; track: MusicTrack; buffer: AudioBuffer; source?: AudioBufferSourceNode; start: number; offset: number };
 export interface GaplessCallbacks {
   progress(track: MusicTrack, position: number, duration: number): void;
   boundary(track: MusicTrack, duration: number): void;
@@ -139,9 +139,21 @@ export class BrowserGaplessPlayer {
     void this.context.close().catch(() => {});
   }
 
+  trackGain?: (track: MusicTrack) => number;
+  refreshGain(): void {
+    for (const slot of [this.current, this.next]) {
+      if (slot?.level) slot.level.gain.setTargetAtTime(this.trackGain?.(slot.track) ?? 1, this.context.currentTime, .055);
+    }
+  }
   private start(slot: Slot): void {
     const source = this.context.createBufferSource();
-    source.buffer = slot.buffer; source.connect(this.gain); slot.source = source;
+    source.buffer = slot.buffer;
+    if (this.trackGain) {
+      slot.level = this.context.createGain();
+      slot.level.gain.value = this.trackGain(slot.track);
+      slot.level.connect(this.gain);
+    }
+    source.connect(slot.level ?? this.gain); slot.source = source;
     // Do not use an onended callback to start another source: it is already
     // scheduled. A delayed main thread can only delay UI state, never this seam.
     source.onended = () => { if (slot.source === source) this.sync(); };
@@ -178,6 +190,7 @@ export class BrowserGaplessPlayer {
     slot.source.onended = null;
     try { slot.source.stop(); } catch {}
     slot.source.disconnect(); slot.source = undefined;
+    slot.level?.disconnect(); slot.level = undefined;
   }
   private clearSources(): void {
     this.playing = false; this.cancelNext(); this.release(this.current);

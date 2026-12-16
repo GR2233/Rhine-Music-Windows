@@ -1,3 +1,4 @@
+import { fetchDirect, directEnvironment } from './online-network.mjs'
 /**
  * QQ 音乐 sidecar：用 @yakult-green-tea/qq-music-api 在本地起一个 API 服务，
  * 由它负责扫码登录、会话续期和取播放地址（含会员/试听降级）。
@@ -22,12 +23,13 @@ async function freePort() {
   })
 }
 
-async function waitForReady(port, timeoutMs = 30000) {
+async function waitForReady(port, isRunning, timeoutMs = 30000) {
   const started = Date.now()
-  while (Date.now() - started < timeoutMs) {
+  while (isRunning() && Date.now() - started < timeoutMs) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/login/status`, { signal: AbortSignal.timeout(2000) })
-      if (response.ok) return true
+      const response = await fetchDirect(`http://127.0.0.1:${port}/login/status`, { signal: AbortSignal.timeout(2000) })
+      await response.body?.cancel()
+      if (response.ok && isRunning()) return true
     } catch { /* 还没起来 */ }
     await new Promise((resolve) => setTimeout(resolve, 400))
   }
@@ -74,7 +76,7 @@ export function stopQQSidecar() {
   }
 }
 
-export async function startQQSidecar({ dataDir }) {
+export async function startQQSidecar({ dataDir, onExit }) {
   const entry = await findEntry()
   if (!entry) throw new Error('没有找到 QQ 音乐 API 组件（qq-api）')
   const port = await freePort()
@@ -83,7 +85,7 @@ export async function startQQSidecar({ dataDir }) {
   await fs.mkdir(stateDir, { recursive: true })
   const child = spawn(process.execPath, [entry], {
     env: {
-      ...process.env,
+      ...directEnvironment(process.env),
       PORT: String(port),
       QQ_AUTH_STATE_PATH: path.join(stateDir, 'qq-device.json'),
       QQ_AUTH_SESSION_PATH: path.join(stateDir, 'qq-session.enc'),
@@ -96,11 +98,23 @@ export async function startQQSidecar({ dataDir }) {
   })
   child.unref()
   runningChild = child
-  child.once('exit', () => { if (runningChild === child) runningChild = null })
   const stop = () => { try { child.kill() } catch { /* 已经退出 */ } }
+  const release = () => {
+    process.removeListener('exit', stop)
+    if (runningChild === child) runningChild = null
+  }
+  let running = true
+  const exited = (code, signal) => {
+    if (!running) return
+    running = false
+    release()
+    try { onExit?.(code, signal) } catch { /* 回调不应影响 sidecar */ }
+  }
+  child.once('error', () => exited(null, null))
+  child.once('exit', exited)
   process.once('exit', stop)
-  const ready = await waitForReady(port)
-  if (!ready) {
+  const ready = await waitForReady(port, () => running && runningChild === child)
+  if (!ready || !running) {
     stop()
     throw new Error('QQ 音乐 API 组件启动失败')
   }

@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { queueForSelectedTrack } from '../src/music-play-scope.ts'
 import { MusicPlayer } from '../src/music-player.ts'
 
 const settle = async () => { for (let i = 0; i < 12; i += 1) await Promise.resolve() }
@@ -250,14 +251,14 @@ test('a late BGM play resolution stays silent when a song has taken over', async
   player.dispose()
 })
 
-function nativeFetch(t) {
+function nativeFetch(t, nativeDriver = "coreaudio") {
   const original = globalThis.fetch
   const calls = []
   const requests = []
   const state = { trackId: '', playing: false, currentTime: 0, duration: 120, deviceId: 'default', endedSerial: 0, nextTrackId: '', boundarySerial: 0 }
   globalThis.fetch = async (url, options) => {
     requests.push({ url, options })
-    if (url === '/api/audio/capabilities') return { ok: true, json: async () => ({ decoderAvailable: true, nativeAvailable: true, devices: [{ id: 'default', name: 'Default' }, { id: '42', name: 'Test DAC' }] }) }
+    if (url === '/api/audio/capabilities') return { ok: true, json: async () => ({ nativeDriver, decoderAvailable: true, nativeAvailable: true, devices: [{ id: 'default', name: 'Default' }, { id: '42', name: 'Test DAC' }] }) }
     if (url === '/api/output/command') {
       const command = JSON.parse(options.body); calls.push(command)
       if (command.action === 'device') state.deviceId = command.deviceId
@@ -317,11 +318,11 @@ for (const mode of transitionModes) {
       assert.equal(first.paused, false)
       near(first.volume, 0.6)
       assert.equal(env.instances.length, 2, 'next song cannot start before the outgoing fade finishes')
-      await env.advance(224)
-      near(first.volume, 0.6 * (1 - 224 / 450))
+      await env.advance(64)
+      near(first.volume, 0.6 * (1 - 64 / 140))
       player.setVolume(0.8)
-      near(first.volume, 0.8 * (1 - 224 / 450), 'volume changes retain the current fade gain')
-      await env.advance(240)
+      near(first.volume, 0.8 * (1 - 64 / 140), 'volume changes retain the current fade gain')
+      await env.advance(80)
     }
     const second = env.instances[2]
     assert.ok(second)
@@ -330,9 +331,9 @@ for (const mode of transitionModes) {
     assert.equal(second.playCalls, 1)
     const volume = mode === 'gapless' ? 0.6 : 0.8
     near(second.volume, mode === 'fade-in-out' ? 0 : volume)
-    await env.advance(224)
-    near(second.volume, mode === 'fade-in-out' ? volume * 224 / 450 : volume)
-    await env.advance(240)
+    await env.advance(64)
+    near(second.volume, mode === 'fade-in-out' ? volume * 64 / 140 : volume)
+    await env.advance(80)
     await switching
     near(second.volume, volume)
     assert.equal(player.state.currentTrack.id, 'second')
@@ -474,7 +475,7 @@ test('changing an outgoing fade to direct playback finishes the current switch o
   await playSettled(env, player, 'first', [track('first'), track('second')])
   const first = env.instances[1]
   const switching = player.play('second')
-  await env.advance(160)
+  await env.advance(64)
   const outgoingVolume = first.volume
   player.setSongTransitionMode('gapless')
   near(first.volume, outgoingVolume, 'an outgoing source must not jump back to full volume')
@@ -498,16 +499,16 @@ test('changing fade-out-only to dual fading preserves the in-flight outgoing env
   const player = new MusicPlayer({ songTransitionMode: 'fade-out', volume: 0.6, bgmEnabled: false })
   await playSettled(env, player, 'first', [track('first'), track('second')])
   const switching = player.play('second')
-  await env.advance(224)
+  await env.advance(64)
   player.setSongTransitionMode('fade-in-out')
   assert.equal(env.instances.length, 2)
-  near(env.instances[1].volume, 0.6 * (1 - 224 / 450))
-  await env.advance(240)
+  near(env.instances[1].volume, 0.6 * (1 - 64 / 140))
+  await env.advance(80)
   const second = env.instances[2]
   near(second.volume, 0)
-  await env.advance(224)
-  near(second.volume, 0.6 * 224 / 450)
-  await env.advance(240)
+  await env.advance(64)
+  near(second.volume, 0.6 * 64 / 140)
+  await env.advance(80)
   await switching
   near(second.volume, 0.6)
   assert.equal(second.playCalls, 1)
@@ -887,5 +888,274 @@ test('progress reads reuse an immutable queue and edits leave old snapshots inta
   player.setQueue(entries.slice(1))
   assert.equal(player.state.queue.length, 1)
   assert.equal(before.length, 2)
+  player.dispose()
+})
+
+test('online results can be moved next or appended without losing the rest of the queue', async t => {
+  const env = environment(t)
+  const player = new MusicPlayer({ volume: 0 })
+  player.setShuffle(false)
+  await playSettled(env, player, 'b', ['a', 'b', 'c'].map(track))
+  player.playNext(track('a'))
+  assert.deepEqual(player.state.queue.map(item => item.id), ['b', 'a', 'c'])
+  player.setShuffle(true)
+  player.playNext(track('qq-external'))
+  assert.equal(player.state.queue[player.state.currentIndex + 1].id, 'qq-external')
+  assert.equal(player.appendTrack(track('ne-123')), true)
+  assert.equal(player.appendTrack(track('ne-123')), false)
+  player.setShuffle(false)
+  assert.deepEqual(player.state.queue.map(item => item.id), ['b', 'qq-external', 'a', 'c', 'ne-123'])
+  player.setRepeatMode('one')
+  player.appendTrack(track('ne-456'))
+  player.setRepeatMode('off')
+  assert.equal(player.state.queue.at(-1).id, 'ne-456')
+  player.dispose()
+})
+
+test('online quality changes keep the position, queue and pause state', async t => {
+  const env = environment(t)
+  const player = new MusicPlayer({ volume: 0 })
+  let quality = 'best'
+  const song = { ...track('qq-test'), get audioUrl() { return '/api/online/qq/stream?mid=test&quality=' + quality } }
+  await playSettled(env, player, song.id, [song, track('b')])
+  player.seek(37)
+  quality = 'flac'
+  const changing = player.reloadOnlineTrack(song.id)
+  await env.advance(1000)
+  await changing
+  const audio = env.instances.at(-1)
+  audio.dispatchEvent(new Event('loadedmetadata'))
+  assert.match(audio.src, /quality=flac/)
+  assert.equal(audio.currentTime, 37)
+  assert.equal(player.state.playing, true)
+  const pause = player.toggle()
+  await env.advance(1000)
+  await pause
+  quality = '128'
+  await player.reloadOnlineTrack(song.id)
+  const paused = env.instances.at(-1)
+  paused.dispatchEvent(new Event('loadedmetadata'))
+  assert.match(paused.src, /quality=128/)
+  assert.equal(paused.playCalls, 0)
+  assert.equal(paused.currentTime, 37)
+  assert.equal(player.state.playing, false)
+  assert.equal(player.state.queue.length, 2)
+  player.dispose()
+})
+
+test('WASAPI preserves exclusive endpoint and online quality, then falls back on device failure', async t => {
+  const env = environment(t)
+  const { calls } = nativeFetch(t, 'wasapi')
+  const player = new MusicPlayer({ volume: 0, bgmEnabled: false })
+  await player.setBackend('coreaudio', 'exclusive:default')
+  let quality = 'best'
+  const song = { ...track('ne-42'), get audioUrl() { return '/api/online/netease/stream?id=42&quality=' + quality } }
+  await player.play(song.id, [song])
+  player.seek(12)
+  await settle()
+  quality = 'lossless'
+  await player.reloadOnlineTrack(song.id)
+  const request = calls.filter(c => c.action === 'play').at(-1)
+  assert.equal(request.quality, 'lossless')
+  assert.equal(request.position, 12)
+  assert.equal(request.deviceId, 'exclusive:default')
+  await env.advance(100)
+  assert.equal(calls.filter(c => c.action === 'seek').length, 0, 'already primed at the requested position')
+  const original = globalThis.fetch
+  globalThis.fetch = async (url, options) => options?.body && JSON.parse(options.body).action === 'play'
+    ? { ok: false, json: async () => ({ error: 'busy' }) } : original(url, options)
+  const fallback = player.play(song.id)
+  await settle(); await settle(); await settle()
+  await env.advance(1200)
+  await fallback
+  assert.equal(player.state.backend, 'browser')
+  assert.equal(player.state.playing, true)
+  assert.match(player.state.outputError, /busy/)
+  player.dispose()
+})
+
+for (const backend of ['browser', 'coreaudio']) {
+  test(backend + ': explicit stop clears the active song while preserving the queue', async t => {
+    const env = environment(t)
+    const player = new MusicPlayer({ volume: 0, bgmEnabled: false })
+    if (backend === 'coreaudio') {
+      nativeFetch(t, 'wasapi')
+      await player.setBackend(backend)
+    }
+    const queue = [track('a'), track('b')]
+    await playSettled(env, player, 'b', queue)
+    const pause = player.toggle()
+    await env.advance(1000)
+    await pause
+    assert.equal(player.state.currentTrack.id, 'b')
+    player.stop({ clearCurrent: true })
+    await env.advance(500)
+    assert.equal(player.state.currentTrack, null)
+    assert.equal(player.state.currentIndex, -1)
+    assert.equal(player.state.duration, 0)
+    assert.equal(player.state.currentTime, 0)
+    assert.equal(player.state.transport, 'idle')
+    assert.equal(player.state.queue.length, 2)
+    await playSettled(env, player, 'a', queue)
+    assert.equal(player.state.playing, true)
+    player.dispose()
+  })
+}
+
+test('manual selection uses prefetched gain, late results stay locked and repeat-one stops lookahead', async t => {
+  const env = environment(t)
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const requests = []
+  globalThis.fetch = (_, options) => new Promise(resolve => {
+    const body = JSON.parse(options.body)
+    requests.push({ ...body, respond: db => resolve({ ok:true, json:async()=>({ db, peak:.9 }) }) })
+  })
+  const player = new MusicPlayer({ volume:.6, bgmEnabled:false })
+  player.setReplayGain({ mode:'track', preamp:0, protect:true })
+  const queue = ['a','b','c','d'].map(track)
+  const start = player.play('a',queue)
+  await settle()
+  assert.deepEqual(requests.map(r=>r.trackId),['a','b','c'])
+  requests[1].respond(-6)
+  await env.advance(2000)
+  await start
+  const audio = env.instances.at(-1)
+  requests[0].respond(-12)
+  await settle()
+  near(audio.volume,.6)
+  const next = player.next()
+  await env.advance(1500)
+  await next
+  assert.equal(player.state.currentTrack.id,'b')
+  near(env.instances.at(-1).volume,.6 * 10 ** (-6/20))
+  assert.deepEqual(requests.map(r=>r.trackId),['a','b','c','d'])
+  player.setRepeatMode('one')
+  await player.next()
+  assert.equal(requests.length,4)
+  player.dispose()
+})
+
+test('WASAPI polls only during playback and prefetch follows queue boundaries', async t => {
+  const env = environment(t)
+  const native = nativeFetch(t, 'wasapi')
+  const player = new MusicPlayer({ bgmEnabled: false })
+  const polls = () => native.requests.filter(r => r.url === '/api/output/state').length
+  await player.setBackend('coreaudio')
+  await env.advance(2000)
+  assert.equal(polls(), 0)
+  await player.play('b', [track('a'),track('b')])
+  player.setRepeatMode('off')
+  assert.equal(player.upcomingTrack(), undefined)
+  player.setRepeatMode('all')
+  assert.equal(player.upcomingTrack()?.id, 'a')
+  player.setRepeatMode('one')
+  assert.equal(player.upcomingTrack(), undefined)
+  await env.advance(1000)
+  assert.ok(polls() > 0)
+  await player.toggle()
+  const paused = polls()
+  await env.advance(2000)
+  assert.equal(polls(), paused)
+  await player.toggle()
+  await env.advance(500)
+  assert.ok(polls() > paused)
+  player.dispose()
+})
+
+test('WASAPI online scrubbing coalesces bursts, keeps the last target and cancels on stop', async t => {
+  const env=environment(t)
+  const native=nativeFetch(t,'wasapi')
+  const player=new MusicPlayer({volume:0,bgmEnabled:false})
+  const song={...track('qq-x'),audioUrl:'/api/online/qq/stream?mid=x&quality=320'}
+  await player.setBackend('coreaudio')
+  await player.play(song.id,[song])
+  const jumps=()=>native.calls.filter(c=>c.action==='seek').map(c=>c.position)
+  for(const n of [40,17,89]){
+    player.seek(n)
+    await env.advance(15)
+  }
+  assert.deepEqual(jumps(),[])
+  assert.equal(player.state.currentTime,89)
+  await env.advance(300)
+  assert.deepEqual(jumps(),[89])
+  assert.equal(player.state.currentTime,89)
+  player.seek(10)
+  player.stop()
+  await env.advance(300)
+  assert.deepEqual(jumps(),[89])
+  player.dispose()
+})
+
+test('starting on a shared online song keeps its selected card and playlist neighbors', async t => {
+  const env = environment(t)
+  for (const source of ['qq','netease']) {
+    const favorite = { ...track('shared'), audioUrl: '/api/online/'+source+'/stream?id=1', albumId: 'favorite' }
+    const selected = { ...favorite, albumId: 'other' }
+    const left = track('left'), right = track('right')
+    const input = [favorite, left, selected, right]
+    const queue = queueForSelectedTrack(input, selected)
+    assert.deepEqual(queue, [left, selected, right])
+    assert.equal(input[0], favorite)
+    assert.deepEqual(queueForSelectedTrack([favorite, right], selected), [selected, right])
+    const player = new MusicPlayer({ bgmEnabled: false })
+    await playSettled(env, player, selected.id, queue)
+    assert.equal(player.state.currentTrack.albumId, 'other')
+    assert.equal(player.upcomingTrack()?.id, 'right')
+    player.dispose()
+  }
+})
+
+test('WASAPI next can supersede an online opening before the old play resolves', async t => {
+  environment(t)
+  const { calls } = nativeFetch(t, 'wasapi')
+  const player = new MusicPlayer({ bgmEnabled: false, volume: 0 })
+  await player.setBackend('coreaudio', 'default')
+  const previous = globalThis.fetch
+  let interrupt
+  globalThis.fetch = async (url, options) => {
+    const command = options?.body && JSON.parse(options.body)
+    if (command?.action === 'play' && command.trackId === 'qq-slow')
+      return new Promise((_, reject) => { interrupt = () => reject(new Error('cancelled')) })
+    if (command?.action === 'cancelNext' && command.supersede) interrupt?.()
+    return previous(url, options)
+  }
+  const songs = ['slow','fast'].map(mid=>({ ...track('qq-'+mid), audioUrl:'/api/online/qq/stream?mid='+mid }))
+  const pending = player.play(songs[0].id, songs)
+  await settle(); await settle()
+  assert.ok(interrupt)
+  await player.next()
+  await pending
+  assert.ok(calls.some(c => c.supersede))
+  assert.equal(player.state.currentTrack.id, 'qq-fast')
+  assert.equal(player.state.backend, 'coreaudio')
+  assert.equal(player.state.playing, true)
+  player.dispose()
+})
+
+test('WASAPI reports only the timing fault, rate limited, without the song identity', async t => {
+  const env = environment(t)
+  const native = nativeFetch(t, 'wasapi')
+  const reports = []
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'chrome')
+  Object.defineProperty(globalThis, 'chrome', { configurable: true, value: { webview: { postMessage: message => reports.push(message) } } })
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'chrome',previous); else delete globalThis.chrome })
+  const player = new MusicPlayer({ bgmEnabled: false, volume: 0 })
+  await player.setBackend('coreaudio')
+  native.state.switches = 1
+  await player.play('qq-test', [track('qq-test')])
+  await env.advance(600)
+  assert.deepEqual(reports, [])
+  native.state.underruns = 6
+  await env.advance(600)
+  native.state.underruns++
+  await env.advance(16000)
+  assert.deepEqual(reports, ['audio:starved'])
+  native.state.lateCallbacks = 1
+  await env.advance(16000)
+  native.state.switches++
+  await env.advance(600)
+  assert.deepEqual(reports, ['audio:starved','audio:late','audio:rerouted'])
+  assert.equal(player.state.playing, true)
   player.dispose()
 })
